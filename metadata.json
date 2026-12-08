@@ -1,0 +1,6 @@
+{
+  "name": "AI Kiseki-zu Pro (車両軌跡図作成ツール)",
+  "description": "Phần mềm mô phỏng và vẽ quỹ đạo di chuyển (軌跡図 - swept path analysis) cho xe tải và xe đầu kéo rơ-moóc trên bản vẽ mặt bằng, tích hợp Gemini AI trích xuất thông số kỹ thuật.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
