@@ -1,49 +1,67 @@
 import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import {
-  MousePointer,
-  PenTool,
-  Spline,
-  Hand,
-  Ruler,
-  ZoomIn,
-  ZoomOut,
-  Maximize2,
-  Trash2,
-  ArrowLeftRight,
-  Plus,
-  BrickWall,
-  Building2,
-  Trees,
-  CircleDot,
-  Check,
-} from 'lucide-react';
-import type {
-  BackgroundImageState,
-  CadDrawingState,
-  LayerVisibility,
-  ObstacleCollision,
-  Point2D,
-  SimulationFrame,
-  SimulationResult,
-  SiteObstacle,
-  VehicleSpecs,
-  Waypoint,
+  DEFAULT_CARGO_SPEC,
+  DEFAULT_CRANE_LIFT_CONFIG,
+  DEFAULT_TERRAIN_SLOPE,
+  inferVehicleBodyStyle,
+  type BackgroundImageState,
+  type BarrierStyle,
+  type CadDrawingState,
+  type CargoPayloadSpec,
+  type CraneLiftConfig,
+  type LayerVisibility,
+  type ObstacleCollision,
+  type Point2D,
+  type SimulationFrame,
+  type SimulationResult,
+  type SiteObstacle,
+  type TerrainSlopeConfig,
+  type VehicleSpecs,
+  type Waypoint,
 } from '../types/kiseki';
+import { computeCraneLiftMetrics } from '../core/cranePhysics';
 import { DEMO_GATE_PILLARS, DEMO_ROAD_POLYLINES } from '../utils/demoScene';
-import { simplifyFreehandPath } from '../utils/kinematics';
-import type { CalibrationMeasurement } from '../utils/calibration';
-import { PlaybackHud } from './PlaybackHud';
+import {
+  assignAutoReverseCusps,
+  resolveAutoGearForNextPoint,
+  simplifyFreehandPath,
+} from '../utils/kinematics';
+import {
+  BARRIER_STYLE_PRESETS,
+  duplicateObstacleWithOffset,
+  getPolylineAngleDeg,
+  getPolylineCentroid,
+  getPolylineLengthMm,
+  inferBarrierStyle,
+  rotatePolylineAroundCentroid,
+  scalePolylineToLength,
+  snapPointOrtho45,
+} from '../utils/barrierGeometry';
+import { getBgImageWorldCorners, type CalibrationMeasurement } from '../utils/calibration';
+import {
+  normalizedAiWaypointsToWorld,
+  refineWaypointsForKinematics,
+  renderSiteSnapshotForAi,
+  summarizeSceneForAi,
+  type AiRouteApiResponse,
+  type AiRouteMode,
+} from '../utils/aiRoute';
+import { useAppStore } from '../store/useAppStore';
+import { FloatingToolbar, FloatingZoomControls } from './FloatingToolbar';
+import { ContextualSubBar } from './ContextualSubBar';
 
 export type ToolMode =
   | 'select'
   | 'draw'
   | 'freehand'
+  | 'ai_route'
   | 'wall'
   | 'building'
   | 'tree'
   | 'pole'
   | 'pan'
-  | 'calibrate';
+  | 'calibrate'
+  | 'rotate_align';
 
 export interface KisekiCanvasHandle {
   exportPng: () => void;
@@ -53,26 +71,33 @@ export interface KisekiCanvasHandle {
 interface KisekiCanvasProps {
   specs: VehicleSpecs;
   waypoints: Waypoint[];
-  onChangeWaypoints: (next: Waypoint[]) => void;
+  onChangeWaypoints: (next: Waypoint[], recordHistory?: boolean) => void;
+  onClearRoute?: () => void;
   simulation: SimulationResult;
   layers: LayerVisibility;
   bgImage: BackgroundImageState | null;
   cadDrawing?: CadDrawingState | null;
   obstacles?: SiteObstacle[];
-  onChangeObstacles?: (next: SiteObstacle[]) => void;
+  onChangeObstacles?: (next: SiteObstacle[], recordHistory?: boolean) => void;
   selectedObstacleId?: string | null;
   onSelectObstacleId?: (id: string | null) => void;
   collisions?: ObstacleCollision[];
   onApplyTwoPointCalibration: (measurement: CalibrationMeasurement) => void;
+  onRotateActiveDrawingDeg?: (deg: number, mode?: 'delta' | 'absolute') => void;
+  activeDrawingAngleDeg?: number;
+  hasScalableDrawing?: boolean;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  onUndo?: () => void;
+  onRedo?: () => void;
+  onBeginDragHistory?: () => void;
+  onEndDragHistory?: () => void;
   toolMode: ToolMode;
   onChangeToolMode: (mode: ToolMode) => void;
-  isPlaying: boolean;
-  onTogglePlay: () => void;
   currentFrameIndex: number;
-  onChangeFrameIndex: (idx: number) => void;
-  playbackSpeed: number;
-  onChangePlaybackSpeed: (speed: number) => void;
-  hideBottomHud?: boolean;
+  cargo?: CargoPayloadSpec;
+  craneLift?: CraneLiftConfig;
+  terrainSlope?: TerrainSlopeConfig;
   ref?: React.Ref<KisekiCanvasHandle>;
 }
 
@@ -185,6 +210,8 @@ function drawDetailedVehicle(
     ctx.stroke();
   };
 
+  const bodyStyle = inferVehicleBodyStyle(specs);
+
   // Draw Trailer first (underneath fifth wheel)
   if (frame.trailerPoly && specs.vehicleType === 'tractor-trailer') {
     const L2 = specs.trailerLength;
@@ -192,17 +219,22 @@ function drawDetailedVehicle(
     const Lt = specs.kingpinToRear;
     const FOH2 = specs.trailerFrontOverhang;
     const ROH2 = Math.max(200, L2 - FOH2 - Lt);
+    const isLowbed = bodyStyle === 'lowbed';
 
     const trailerFill =
       mode === 'active'
         ? frame.jackknifeViolation
-          ? 'rgba(220, 38, 38, 0.18)'
+          ? 'rgba(220, 38, 38, 0.22)'
+          : isLowbed
+          ? 'rgba(220, 38, 38, 0.14)'
           : 'rgba(14, 165, 233, 0.14)'
         : 'none';
     const trailerStroke =
       mode === 'active'
         ? frame.jackknifeViolation
           ? '#dc2626'
+          : isLowbed
+          ? '#b91c1c'
           : '#0369a1'
         : mode === 'start'
         ? '#059669'
@@ -223,7 +255,7 @@ function drawDetailedVehicle(
             x: frame.kingpin.x + offset * cos - side * halfTrack * sin,
             y: frame.kingpin.y + offset * sin + side * halfTrack * cos,
           };
-          drawLocalRect(tireOrigin, frame.trailerAngle, -460, 460, 140, '#1e293b', '#0f172a', 1);
+          drawLocalRect(tireOrigin, frame.trailerAngle, -460, 460, 155, '#1e293b', '#0f172a', 1);
         }
       }
     }
@@ -239,7 +271,52 @@ function drawDetailedVehicle(
       mode === 'active' ? 2 : 1.25
     );
 
-    if (mode === 'active' && pxPerMm > 0.015) {
+    if (mode === 'active' && pxPerMm > 0.014) {
+      // Detailed top-down deck / container ribs
+      if (isLowbed) {
+        drawLocalRect(
+          frame.kingpin,
+          frame.trailerAngle,
+          -1800,
+          FOH2 - 120,
+          W2 * 0.34,
+          'rgba(220, 38, 38, 0.18)',
+          '#b91c1c',
+          1
+        );
+        drawLocalRect(
+          frame.kingpin,
+          frame.trailerAngle,
+          -(Lt + ROH2) + 250,
+          -2000,
+          W2 * 0.43,
+          'rgba(71, 85, 105, 0.14)',
+          'rgba(71, 85, 105, 0.45)',
+          0.9
+        );
+      } else {
+        const ribs = 5;
+        for (let r = 1; r < ribs; r++) {
+          const rx = FOH2 - (r / ribs) * L2;
+          const cos = Math.cos(frame.trailerAngle);
+          const sin = Math.sin(frame.trailerAngle);
+          const pA = toScreen({
+            x: frame.kingpin.x + rx * cos - (W2 * 0.46) * sin,
+            y: frame.kingpin.y + rx * sin + (W2 * 0.46) * cos,
+          });
+          const pB = toScreen({
+            x: frame.kingpin.x + rx * cos + (W2 * 0.46) * sin,
+            y: frame.kingpin.y + rx * sin - (W2 * 0.46) * cos,
+          });
+          ctx.beginPath();
+          ctx.moveTo(pA.x, pA.y);
+          ctx.lineTo(pB.x, pB.y);
+          ctx.strokeStyle = 'rgba(3, 105, 161, 0.25)';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+      }
+
       const cos = Math.cos(frame.trailerAngle);
       const sin = Math.sin(frame.trailerAngle);
       const pFront = toScreen({
@@ -259,24 +336,47 @@ function drawDetailedVehicle(
       ctx.stroke();
       ctx.setLineDash([]);
     }
+
+    // Glowing rear reverse backup lights on trailer when reversing
+    if (mode === 'active' && frame.reverse) {
+      for (const side of [-1, 1]) {
+        const lamp = {
+          x: frame.kingpin.x - (Lt + ROH2) * Math.cos(frame.trailerAngle) - side * (W2 * 0.34) * Math.sin(frame.trailerAngle),
+          y: frame.kingpin.y - (Lt + ROH2) * Math.sin(frame.trailerAngle) + side * (W2 * 0.34) * Math.cos(frame.trailerAngle),
+        };
+        const sp = toScreen(lamp);
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, Math.max(3, 180 * pxPerMm), 0, Math.PI * 2);
+        ctx.fillStyle = '#fff7ed';
+        ctx.fill();
+        ctx.strokeStyle = '#ea580c';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+    }
   }
 
-  // Draw Tractor / Rigid Truck
+  // Draw Tractor / Rigid Truck / Mobile Crane
   const L1 = specs.tractorWheelbase;
   const W1 = specs.tractorWidth;
   const FOH1 = specs.tractorFrontOverhang;
   const ROH1 = specs.tractorRearOverhang;
+  const isCrane = bodyStyle === 'crane';
 
   const tractorFill =
     mode === 'active'
       ? frame.turnRadiusViolation
         ? 'rgba(220, 38, 38, 0.22)'
+        : isCrane
+        ? 'rgba(234, 179, 8, 0.22)'
         : 'rgba(2, 132, 199, 0.20)'
       : 'none';
   const tractorStroke =
     mode === 'active'
       ? frame.turnRadiusViolation
         ? '#dc2626'
+        : isCrane
+        ? '#854d0e'
         : '#0f172a'
       : mode === 'start'
       ? '#059669'
@@ -286,62 +386,191 @@ function drawDetailedVehicle(
 
   if (!isGhost) {
     const steerRad = (frame.steeringAngleDeg * Math.PI) / 180;
+    const tireHalfW = isCrane ? 210 : 145;
+    const tireHalfL = isCrane ? 620 : 480;
     for (const w of frame.tractorFrontWheels) {
-      drawLocalRect(w, frame.tractorAngle + steerRad, -480, 480, 145, '#0f172a', '#0f172a', 1);
+      drawLocalRect(w, frame.tractorAngle + steerRad, -tireHalfL, tireHalfL, tireHalfW, '#0f172a', '#0f172a', 1);
     }
     for (const w of frame.tractorRearWheels) {
-      drawLocalRect(w, frame.tractorAngle, -480, 480, 165, '#0f172a', '#0f172a', 1);
+      drawLocalRect(w, frame.tractorAngle, -tireHalfL, tireHalfL, isCrane ? 210 : 175, '#0f172a', '#0f172a', 1);
     }
   }
 
-  drawLocalRect(
-    frame.tractorRearAxle,
-    frame.tractorAngle,
-    -ROH1,
-    L1 + FOH1,
-    W1 / 2,
-    tractorFill,
-    tractorStroke,
-    mode === 'active' ? 2 : 1.25
-  );
-
-  if (!isGhost) {
+  if (isCrane) {
+    // Overall swept bounding envelope outline (dashed subtle when active, solid for start/end/ghost)
     drawLocalRect(
       frame.tractorRearAxle,
       frame.tractorAngle,
-      L1 + FOH1 - 650,
-      L1 + FOH1 - 160,
-      W1 / 2 - 220,
-      mode === 'active' ? 'rgba(56, 189, 248, 0.35)' : 'none',
+      -ROH1,
+      L1 + FOH1,
+      W1 / 2,
+      mode === 'active' ? 'rgba(254, 249, 195, 0.22)' : 'none',
       tractorStroke,
-      1
+      mode === 'active' ? 1.5 : 1.15
     );
 
-    if (specs.vehicleType === 'tractor-trailer') {
-      const kp = toScreen(frame.kingpin);
+    if (!isGhost) {
+      // Carrier chassis body
+      const carrierFront = Math.min(L1 + FOH1 * 0.45, L1 + 1450);
+      const carrierRear = -Math.min(ROH1 * 0.78, 2200);
+      drawLocalRect(
+        frame.tractorRearAxle,
+        frame.tractorAngle,
+        carrierRear,
+        carrierFront,
+        W1 * 0.46,
+        mode === 'active' ? 'rgba(51, 65, 85, 0.22)' : 'none',
+        '#334155',
+        1.2
+      );
+      // Rear counterweight block
+      drawLocalRect(
+        frame.tractorRearAxle,
+        frame.tractorAngle,
+        -ROH1,
+        -ROH1 * 0.45,
+        W1 * 0.45,
+        mode === 'active' ? 'rgba(30, 41, 59, 0.55)' : 'none',
+        '#0f172a',
+        1.2
+      );
+      // Right-side operator cab
+      const cos = Math.cos(frame.tractorAngle);
+      const sin = Math.sin(frame.tractorAngle);
+      const cabOrigin = {
+        x: frame.tractorRearAxle.x + L1 * 0.5 * cos - (W1 * 0.24) * sin,
+        y: frame.tractorRearAxle.y + L1 * 0.5 * sin + (W1 * 0.24) * cos,
+      };
+      drawLocalRect(
+        cabOrigin,
+        frame.tractorAngle,
+        -900,
+        1100,
+        W1 * 0.19,
+        mode === 'active' ? 'rgba(56, 189, 248, 0.45)' : 'none',
+        '#854d0e',
+        1.1
+      );
+      // Yellow Telescopic Boom reaching exact front tip L1 + FOH1
+      drawLocalRect(
+        frame.tractorRearAxle,
+        frame.tractorAngle,
+        -ROH1 * 0.52,
+        L1 + FOH1,
+        Math.max(240, W1 * 0.14),
+        mode === 'active' ? 'rgba(250, 204, 21, 0.82)' : 'rgba(250, 204, 21, 0.3)',
+        '#854d0e',
+        mode === 'active' ? 1.8 : 1.2
+      );
+      // Slewing turret center circle
+      const turretCenter = toScreen({
+        x: frame.tractorRearAxle.x + L1 * 0.34 * cos,
+        y: frame.tractorRearAxle.y + L1 * 0.34 * sin,
+      });
       ctx.beginPath();
-      ctx.arc(kp.x, kp.y, Math.max(3, 180 * pxPerMm), 0, Math.PI * 2);
-      ctx.fillStyle = frame.jackknifeViolation ? '#dc2626' : '#0284c7';
-      ctx.fill();
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 1;
+      ctx.arc(turretCenter.x, turretCenter.y, Math.max(4, 720 * pxPerMm), 0, Math.PI * 2);
+      ctx.strokeStyle = '#854d0e';
+      ctx.lineWidth = 1.2;
       ctx.stroke();
+    }
+  } else {
+    drawLocalRect(
+      frame.tractorRearAxle,
+      frame.tractorAngle,
+      -ROH1,
+      L1 + FOH1,
+      W1 / 2,
+      tractorFill,
+      tractorStroke,
+      mode === 'active' ? 2 : 1.25
+    );
+
+    if (!isGhost) {
+      // Windshield + Cab separator line + Side mirrors
+      drawLocalRect(
+        frame.tractorRearAxle,
+        frame.tractorAngle,
+        L1 + FOH1 - 650,
+        L1 + FOH1 - 160,
+        W1 / 2 - 220,
+        mode === 'active' ? 'rgba(56, 189, 248, 0.42)' : 'none',
+        tractorStroke,
+        1
+      );
+      if (mode === 'active' && pxPerMm > 0.012) {
+        const cabBack = L1 + FOH1 - Math.min(2350, L1 * 0.48 + FOH1);
+        const cos = Math.cos(frame.tractorAngle);
+        const sin = Math.sin(frame.tractorAngle);
+        const pL = toScreen({
+          x: frame.tractorRearAxle.x + cabBack * cos - (W1 / 2) * sin,
+          y: frame.tractorRearAxle.y + cabBack * sin + (W1 / 2) * cos,
+        });
+        const pR = toScreen({
+          x: frame.tractorRearAxle.x + cabBack * cos + (W1 / 2) * sin,
+          y: frame.tractorRearAxle.y + cabBack * sin - (W1 / 2) * cos,
+        });
+        ctx.beginPath();
+        ctx.moveTo(pL.x, pL.y);
+        ctx.lineTo(pR.x, pR.y);
+        ctx.strokeStyle = 'rgba(15, 23, 42, 0.45)';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
+
+      if (specs.vehicleType === 'tractor-trailer') {
+        const kp = toScreen(frame.kingpin);
+        ctx.beginPath();
+        ctx.arc(kp.x, kp.y, Math.max(3, 180 * pxPerMm), 0, Math.PI * 2);
+        ctx.fillStyle = frame.jackknifeViolation ? '#dc2626' : '#0284c7';
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      } else if (mode === 'active' && frame.reverse) {
+        // Glowing rear reverse backup lights on rigid truck when reversing
+        for (const side of [-1, 1]) {
+          const lamp = {
+            x: frame.tractorRearAxle.x - ROH1 * Math.cos(frame.tractorAngle) - side * (W1 * 0.34) * Math.sin(frame.tractorAngle),
+            y: frame.tractorRearAxle.y - ROH1 * Math.sin(frame.tractorAngle) + side * (W1 * 0.34) * Math.cos(frame.tractorAngle),
+          };
+          const sp = toScreen(lamp);
+          ctx.beginPath();
+          ctx.arc(sp.x, sp.y, Math.max(3, 180 * pxPerMm), 0, Math.PI * 2);
+          ctx.fillStyle = '#fff7ed';
+          ctx.fill();
+          ctx.strokeStyle = '#ea580c';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+      }
     }
   }
 
   if ((mode === 'start' || mode === 'end') && pxPerMm > 0.008) {
-    const labelOffsetX =
-      mode === 'start'
-        ? -Math.sin(frame.tractorAngle) * (W1 / 2 + 1200)
-        : Math.cos(frame.tractorAngle) * (L1 + FOH1 + 1100);
-    const labelOffsetY =
-      mode === 'start'
-        ? Math.cos(frame.tractorAngle) * (W1 / 2 + 1200)
-        : Math.sin(frame.tractorAngle) * (L1 + FOH1 + 1100);
-    const labelPos = toScreen({
-      x: frame.tractorRearAxle.x + labelOffsetX,
-      y: frame.tractorRearAxle.y + labelOffsetY,
-    });
+    let labelWorld: Point2D;
+    if (mode === 'start') {
+      labelWorld = {
+        x: frame.tractorRearAxle.x - Math.sin(frame.tractorAngle) * (W1 / 2 + 1200),
+        y: frame.tractorRearAxle.y + Math.cos(frame.tractorAngle) * (W1 / 2 + 1200),
+      };
+    } else if (frame.reverse && specs.vehicleType === 'tractor-trailer' && frame.kingpin) {
+      const tailDist = specs.kingpinToRear + Math.max(400, specs.trailerLength - specs.trailerFrontOverhang - specs.kingpinToRear) + 1200;
+      labelWorld = {
+        x: frame.kingpin.x - Math.cos(frame.trailerAngle) * tailDist,
+        y: frame.kingpin.y - Math.sin(frame.trailerAngle) * tailDist,
+      };
+    } else if (frame.reverse) {
+      labelWorld = {
+        x: frame.tractorRearAxle.x - Math.cos(frame.tractorAngle) * (ROH1 + 1200),
+        y: frame.tractorRearAxle.y - Math.sin(frame.tractorAngle) * (ROH1 + 1200),
+      };
+    } else {
+      labelWorld = {
+        x: frame.tractorRearAxle.x + Math.cos(frame.tractorAngle) * (L1 + FOH1 + 1100),
+        y: frame.tractorRearAxle.y + Math.sin(frame.tractorAngle) * (L1 + FOH1 + 1100),
+      };
+    }
+    const labelPos = toScreen(labelWorld);
     const text = mode === 'start' ? '開始 / Bắt đầu' : '終了 / Kết thúc';
     ctx.font = '600 11px "Plus Jakarta Sans", "Noto Sans JP", sans-serif';
     ctx.textAlign = 'center';
@@ -359,6 +588,7 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
   specs,
   waypoints,
   onChangeWaypoints,
+  onClearRoute,
   simulation,
   layers,
   bgImage,
@@ -369,21 +599,36 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
   onSelectObstacleId,
   collisions = [],
   onApplyTwoPointCalibration,
+  onRotateActiveDrawingDeg,
+  activeDrawingAngleDeg = 0,
+  hasScalableDrawing = false,
+  canUndo = false,
+  canRedo = false,
+  onUndo,
+  onRedo,
+  onBeginDragHistory,
+  onEndDragHistory,
   toolMode,
   onChangeToolMode,
-  isPlaying,
-  onTogglePlay,
   currentFrameIndex,
-  onChangeFrameIndex,
-  playbackSpeed,
-  onChangePlaybackSpeed,
-  hideBottomHud = false,
+  cargo = DEFAULT_CARGO_SPEC,
+  craneLift = DEFAULT_CRANE_LIFT_CONFIG,
+  terrainSlope = DEFAULT_TERRAIN_SLOPE,
   ref,
 }) => {
+  const { theme, t, setCurrentFrameIndex, setIsPlaying } = useAppStore();
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
   const offscreenOutlineRef = useRef<HTMLCanvasElement | null>(null);
+  const sweptCacheMetaRef = useRef<{ key: string; sim: SimulationResult | null }>({
+    key: '',
+    sim: null,
+  });
+  const outlineCacheMetaRef = useRef<{ key: string; sim: SimulationResult | null }>({
+    key: '',
+    sim: null,
+  });
   const loadedBgImgRef = useRef<HTMLImageElement | null>(null);
 
   const [canvasSize, setCanvasSize] = useState({ width: 960, height: 680 });
@@ -406,37 +651,224 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
   );
 
   const [drawReverseMode, setDrawReverseMode] = useState(false);
+  const [autoSwitchGear, setAutoSwitchGear] = useState(true);
   const [hoverWorld, setHoverWorld] = useState<Point2D | null>(null);
   const [spacePressed, setSpacePressed] = useState(false);
+  const [shiftPressed, setShiftPressed] = useState(false);
+
+  // CAD Barrier (Curb / Guardrail / Wall) drawing & right-click quick menu state
+  const [activeBarrierStyle, setActiveBarrierStyle] = useState<BarrierStyle>('curb');
+  const [quickSegLenM, setQuickSegLenM] = useState<string>('5.0');
+  const [quickSegAngleDeg, setQuickSegAngleDeg] = useState<string>('0');
+  const [contextMenu, setContextMenu] = useState<{
+    screenX: number;
+    screenY: number;
+    world: Point2D;
+    obstacleId: string | null;
+  } | null>(null);
+
+  // Detect any unflipped >105 deg sharp reversal where tractor would spin 180 deg in forward/same gear
+  const hasUnflippedSharpCusp = React.useMemo(() => {
+    if (waypoints.length < 3) return false;
+    for (let i = 2; i < waypoints.length; i++) {
+      const p0 = waypoints[i - 2];
+      const p1 = waypoints[i - 1];
+      const p2 = waypoints[i];
+      if (Boolean(p1.reverse) !== Boolean(p2.reverse)) continue;
+      const v1x = p1.x - p0.x;
+      const v1y = p1.y - p0.y;
+      const len1 = Math.hypot(v1x, v1y);
+      const v2x = p2.x - p1.x;
+      const v2y = p2.y - p1.y;
+      const len2 = Math.hypot(v2x, v2y);
+      if (len1 >= 800 && len2 >= 500) {
+        const dot = (v1x * v2x + v1y * v2y) / (len1 * len2);
+        if (dot < -0.26) return true;
+      }
+    }
+    return false;
+  }, [waypoints]);
 
   // Freehand, wall, building, circle obstacle draft states
   const [freehandStroke, setFreehandStroke] = useState<Point2D[]>([]);
   const freehandStrokeRef = useRef<Point2D[]>([]);
   const [draftWallPoints, setDraftWallPoints] = useState<Point2D[]>([]);
-  const [draftFreehandWall, setDraftFreehandWall] = useState<Point2D[]>([]);
-  const draftFreehandWallRef = useRef<Point2D[]>([]);
   const [draftBuildingRect, setDraftBuildingRect] = useState<{ start: Point2D; end: Point2D } | null>(null);
   const [draftCircleObs, setDraftCircleObs] = useState<{ kind: 'tree' | 'pole'; center: Point2D; radiusMm: number } | null>(null);
 
-  // Calibration state (Length + Angle)
+  // Calibration state (Distance-only by default, with explicit m / mm unit toggle) and Angle Alignment
   const [calibPoints, setCalibPoints] = useState<Point2D[]>([]);
-  const [calibInputMm, setCalibInputMm] = useState('10000');
+  const [calibUnit, setCalibUnit] = useState<'m' | 'mm'>('m');
+  const [calibInputVal, setCalibInputVal] = useState('10');
   const [calibAngleDeg, setCalibAngleDeg] = useState('0');
-  const [calibAlignAngle, setCalibAlignAngle] = useState(true);
+  const [calibNotice, setCalibNotice] = useState<string | null>(null);
+  const [bgImgVersion, setBgImgVersion] = useState(0);
+
+  // AI Optimal Route Generation state (reads imported PDF / Image / DXF + optional freehand guide)
+  const [aiRouteMode, setAiRouteMode] = useState<AiRouteMode>('auto');
+  const [aiRouteInstruction, setAiRouteInstruction] = useState('');
+  const [isGeneratingAiRoute, setIsGeneratingAiRoute] = useState(false);
+  const [aiRouteResult, setAiRouteResult] = useState<{
+    summary: string;
+    maneuverType: 'forward' | 'forward-reverse' | 'reverse';
+    waypointCount: number;
+  } | null>(null);
+  const [aiRouteError, setAiRouteError] = useState<string | null>(null);
+
+  const activeSiteSourceLabel = React.useMemo(() => {
+    const parts: string[] = [];
+    if (bgImage) {
+      const isPdf = bgImage.fileName.toLowerCase().endsWith('.pdf');
+      parts.push(`${isPdf ? 'PDF' : 'Ảnh'}: ${bgImage.fileName}`);
+    }
+    if (layers.cadOverlay && cadDrawing && cadDrawing.visible) {
+      parts.push(`CAD: ${cadDrawing.fileName}`);
+    }
+    if (parts.length === 0 && layers.demoSitePlan) {
+      parts.push('Mặt bằng mẫu 9m×9m');
+    }
+    return parts.length > 0 ? parts.join(' + ') : 'Khung vẽ trống';
+  }, [bgImage, cadDrawing, layers.cadOverlay, layers.demoSitePlan]);
+
+  const handleGenerateAiRoute = useCallback(
+    async (overrideMode?: AiRouteMode) => {
+      if (isGeneratingAiRoute) return;
+      const requestedMode = overrideMode ?? aiRouteMode;
+      const effectiveMode: AiRouteMode =
+        requestedMode === 'optimize-freehand' && waypoints.length < 2 ? 'auto' : requestedMode;
+
+      setIsGeneratingAiRoute(true);
+      setAiRouteError(null);
+      setAiRouteResult(null);
+
+      try {
+        const includeGuideOverlay =
+          effectiveMode === 'optimize-freehand' && waypoints.length >= 2;
+
+        const snapshot = await renderSiteSnapshotForAi({
+          bgImage,
+          cadDrawing: cadDrawing ?? null,
+          obstacles,
+          layers,
+          guideWaypoints: includeGuideOverlay ? waypoints : undefined,
+          includeGuideOverlay,
+        });
+
+        const sceneSummary = summarizeSceneForAi({
+          bgImage,
+          cadDrawing: cadDrawing ?? null,
+          obstacles: layers.obstacles ? obstacles : [],
+          demoSitePlan: layers.demoSitePlan,
+          bounds: snapshot.bounds,
+          specs,
+          guideWaypoints: includeGuideOverlay ? waypoints : undefined,
+        });
+
+        const resp = await fetch('/api/ai/generate-route', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            snapshotBase64: snapshot.base64,
+            mimeType: snapshot.mimeType,
+            bounds: snapshot.bounds,
+            specs,
+            mode: effectiveMode,
+            instruction: aiRouteInstruction.trim(),
+            sceneSummary,
+            guidePoints: snapshot.normalizedGuidePoints,
+          }),
+        });
+
+        const data = (await resp.json().catch(() => ({}))) as Partial<AiRouteApiResponse> & {
+          error?: string;
+        };
+
+        if (!resp.ok) {
+          throw new Error(data.error || `Lỗi máy chủ AI (HTTP ${resp.status})`);
+        }
+
+        if (!Array.isArray(data.waypoints) || data.waypoints.length < 2) {
+          throw new Error(
+            'AI chưa xác định đủ điểm lộ trình hợp lệ. Hãy thử vẽ nét gợi ý bằng "Vẽ tự do" hoặc nhập thêm hướng dẫn.'
+          );
+        }
+
+        const mappedWaypoints = normalizedAiWaypointsToWorld(
+          data.waypoints,
+          snapshot.bounds,
+          effectiveMode
+        );
+        if (mappedWaypoints.length < 2) {
+          throw new Error('Các điểm lộ trình AI trả về quá gần nhau. Vui lòng thử lại.');
+        }
+
+        const refined = refineWaypointsForKinematics(
+          mappedWaypoints,
+          specs,
+          layers.obstacles ? obstacles : []
+        );
+
+        onChangeWaypoints(refined.waypoints);
+        setIsPlaying(false);
+        setCurrentFrameIndex(0);
+        setSelectedWaypointId(null);
+        const statusNote =
+          refined.collisionCount === 0 && refined.violationCount === 0
+            ? `Đạt chuẩn (${refined.totalDistanceM}m)`
+            : `${refined.totalDistanceM}m • ${refined.violationCount} cảnh báo cua, ${refined.collisionCount} va chạm`;
+        setAiRouteResult({
+          summary: `${
+            data.summary ||
+            'Đã sinh lộ trình tối ưu theo bản vẽ mặt bằng. / 図面に基づき最適ルートを生成しました。'
+          } [${statusNote}]`,
+          maneuverType:
+            data.maneuverType === 'forward-reverse' || data.maneuverType === 'reverse'
+              ? data.maneuverType
+              : refined.waypoints.some((w) => w.reverse)
+              ? 'forward-reverse'
+              : 'forward',
+          waypointCount: refined.waypoints.length,
+        });
+      } catch (err: unknown) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Không thể kết nối AI sinh lộ trình. Vui lòng thử lại.';
+        setAiRouteError(msg);
+      } finally {
+        setIsGeneratingAiRoute(false);
+      }
+    },
+    [
+      isGeneratingAiRoute,
+      aiRouteMode,
+      waypoints,
+      bgImage,
+      cadDrawing,
+      obstacles,
+      layers,
+      specs,
+      aiRouteInstruction,
+      onChangeWaypoints,
+      setCurrentFrameIndex,
+      setIsPlaying,
+    ]
+  );
 
   // Dragging refs
   const dragStateRef = useRef<{
     type:
       | 'none'
       | 'pan'
+      | 'right-pan-or-menu'
       | 'waypoint'
       | 'obstacle'
       | 'obstacle-resize-building'
       | 'obstacle-rotate-building'
+      | 'obstacle-rotate-wall'
       | 'obstacle-resize-circle'
       | 'obstacle-move-vertex'
       | 'freehand'
-      | 'wall-freehand'
       | 'building'
       | 'circle-obs';
     startScreen: Point2D;
@@ -447,6 +879,8 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
     initialObstacle?: SiteObstacle;
     vertexIndex?: number;
     circleKind?: 'tree' | 'pole';
+    wallCentroid?: Point2D;
+    wallStartAngle?: number;
   }>({
     type: 'none',
     startScreen: { x: 0, y: 0 },
@@ -454,27 +888,34 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
     startView: view,
   });
 
-  // Load background HTMLImageElement when bgImage.dataUrl changes
+  // Load background HTMLImageElement when bgImage.dataUrl changes and trigger immediate redraw
   useEffect(() => {
+    loadedBgImgRef.current = null;
     if (!bgImage) {
-      loadedBgImgRef.current = null;
+      setBgImgVersion((v) => v + 1);
       return;
     }
+    let cancelled = false;
     const img = new Image();
     img.onload = () => {
+      if (cancelled) return;
       loadedBgImgRef.current = img;
+      setBgImgVersion((v) => v + 1);
     };
     img.src = bgImage.dataUrl;
+    return () => {
+      cancelled = true;
+    };
   }, [bgImage?.dataUrl]);
 
   // Fit view helper
   const fitToView = useCallback(() => {
     const w = canvasSize.width;
     const h = canvasSize.height;
-    let minX = -24500;
-    let maxX = 29000;
-    let minY = -6000;
-    let maxY = 23500;
+    let minX = -25500;
+    let maxX = 41000;
+    let minY = -7500;
+    let maxY = 27500;
 
     if (cadDrawing && cadDrawing.visible && layers.cadOverlay && !layers.demoSitePlan) {
       const b = cadDrawing.bounds;
@@ -496,12 +937,12 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
       minY = Math.min(...corners.map((c) => c.y)) - 4000;
       maxY = Math.max(...corners.map((c) => c.y)) + 4000;
     } else if (bgImage && !layers.demoSitePlan) {
-      const wMm = bgImage.naturalWidth * bgImage.mmPerPixel;
-      const hMm = bgImage.naturalHeight * bgImage.mmPerPixel;
-      minX = bgImage.offsetX - 3000;
-      maxX = bgImage.offsetX + wMm + 3000;
-      minY = bgImage.offsetY - 3000;
-      maxY = bgImage.offsetY + hMm + 3000;
+      const corners = getBgImageWorldCorners(bgImage);
+      const padMm = Math.max(2000, Math.min(8000, (bgImage.naturalWidth * bgImage.mmPerPixel) * 0.08));
+      minX = Math.min(...corners.map((c) => c.x)) - padMm;
+      maxX = Math.max(...corners.map((c) => c.x)) + padMm;
+      minY = Math.min(...corners.map((c) => c.y)) - padMm;
+      maxY = Math.max(...corners.map((c) => c.y)) + padMm;
     } else if (!layers.demoSitePlan && waypoints.length >= 2) {
       minX = Math.min(...waypoints.map((p) => p.x)) - 12000;
       maxX = Math.max(...waypoints.map((p) => p.x)) + 8000;
@@ -514,14 +955,14 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
       maxY = 12000;
     }
 
-    const spanX = Math.max(5000, maxX - minX);
-    const spanY = Math.max(5000, maxY - minY);
+    const spanX = Math.max(2000, maxX - minX);
+    const spanY = Math.max(2000, maxY - minY);
     const pad = 0.88;
     const pxPerMm = Math.min((w * pad) / spanX, (h * pad) / spanY);
     setView({
       centerX: (minX + maxX) / 2,
       centerY: (minY + maxY) / 2,
-      pxPerMm: Math.max(0.002, Math.min(0.18, pxPerMm)),
+      pxPerMm: Math.max(0.0005, Math.min(0.5, pxPerMm)),
     });
   }, [canvasSize.width, canvasSize.height, layers.demoSitePlan, layers.cadOverlay, cadDrawing, bgImage, waypoints]);
 
@@ -565,29 +1006,39 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
     }
   }, [canvasSize.width, fitToView]);
 
-  const commitDraftWall = useCallback(() => {
-    if (draftWallPoints.length >= 2 && onChangeObstacles) {
-      const newWall: SiteObstacle = {
-        id: `obs-wall-${Date.now()}`,
-        kind: 'wall',
-        label: `Bức tường ${obstacles.filter((o) => o.kind === 'wall').length + 1}`,
-        points: draftWallPoints.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) })),
-        thicknessMm: 280,
-        heightMm: 2200,
-      };
-      onChangeObstacles([...obstacles, newWall]);
-      setSelectedObstacleId(newWall.id);
-    }
-    setDraftWallPoints([]);
-  }, [draftWallPoints, obstacles, onChangeObstacles]);
+  const commitDraftWall = useCallback(
+    (pointsOverride?: Point2D[], styleOverride?: BarrierStyle) => {
+      const pts = pointsOverride ?? draftWallPoints;
+      const bStyle = styleOverride ?? activeBarrierStyle;
+      if (pts.length >= 2 && onChangeObstacles) {
+        const preset = BARRIER_STYLE_PRESETS[bStyle];
+        const count = obstacles.filter((o) => o.kind === 'wall').length + 1;
+        const newWall: SiteObstacle = {
+          id: `obs-wall-${Date.now()}`,
+          kind: 'wall',
+          barrierStyle: bStyle,
+          label: `${preset.defaultLabel} ${count}`,
+          points: pts.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) })),
+          thicknessMm: preset.defaultThicknessMm,
+          heightMm: preset.defaultHeightMm,
+        };
+        onChangeObstacles([...obstacles, newWall]);
+        setSelectedObstacleId(newWall.id);
+      }
+      setDraftWallPoints([]);
+    },
+    [draftWallPoints, activeBarrierStyle, obstacles, onChangeObstacles, setSelectedObstacleId]
+  );
 
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Shift') setShiftPressed(true);
       if (e.code === 'Space' && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA') {
         e.preventDefault();
         setSpacePressed(true);
       } else if (e.key === 'Escape') {
+        setContextMenu(null);
         setCalibPoints([]);
         setDraftWallPoints([]);
         setDraftBuildingRect(null);
@@ -596,9 +1047,21 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
         onChangeToolMode('select');
       } else if (e.key === 'Enter' && toolMode === 'wall') {
         commitDraftWall();
+      } else if (
+        (e.key === 'Delete' || e.key === 'Backspace') &&
+        toolMode === 'select' &&
+        selectedObstacleId &&
+        onChangeObstacles &&
+        document.activeElement?.tagName !== 'INPUT' &&
+        document.activeElement?.tagName !== 'TEXTAREA'
+      ) {
+        e.preventDefault();
+        onChangeObstacles(obstacles.filter((o) => o.id !== selectedObstacleId));
+        setSelectedObstacleId(null);
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Shift') setShiftPressed(false);
       if (e.code === 'Space') {
         setSpacePressed(false);
       }
@@ -609,10 +1072,11 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [toolMode, onChangeToolMode, commitDraftWall]);
+  }, [toolMode, onChangeToolMode, commitDraftWall, selectedObstacleId, obstacles, onChangeObstacles, setSelectedObstacleId]);
 
   useEffect(() => {
-    if (toolMode !== 'calibrate') setCalibPoints([]);
+    setContextMenu(null);
+    if (toolMode !== 'calibrate' && toolMode !== 'rotate_align') setCalibPoints([]);
     if (toolMode !== 'wall') setDraftWallPoints([]);
     if (toolMode !== 'building') setDraftBuildingRect(null);
     if (toolMode !== 'freehand') {
@@ -656,11 +1120,13 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
     ctx.save();
     ctx.scale(dpr, dpr);
 
-    // 1. CAD drafting backdrop
-    ctx.fillStyle = '#f8fafc';
+    const isDark = theme === 'dark';
+
+    // 1. CAD drafting backdrop (#111113 dark / #FFFFFF light)
+    ctx.fillStyle = isDark ? '#111113' : '#ffffff';
     ctx.fillRect(0, 0, w, h);
 
-    // 2. Adaptive CAD Grid
+    // 2. Adaptive CAD Engineering Grid
     if (layers.grid) {
       const topLeft = screenToWorld(0, 0);
       const botRight = screenToWorld(w, h);
@@ -674,7 +1140,13 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
         ctx.beginPath();
         ctx.moveTo(sx, 0);
         ctx.lineTo(sx, h);
-        ctx.strokeStyle = isMajor ? '#e2e8f0' : '#f1f5f9';
+        ctx.strokeStyle = isDark
+          ? isMajor
+            ? '#242429'
+            : '#1a1a1e'
+          : isMajor
+            ? '#e4e4e7'
+            : '#f4f4f5';
         ctx.lineWidth = 1;
         ctx.stroke();
       }
@@ -684,18 +1156,24 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
         ctx.beginPath();
         ctx.moveTo(0, sy);
         ctx.lineTo(w, sy);
-        ctx.strokeStyle = isMajor ? '#e2e8f0' : '#f1f5f9';
+        ctx.strokeStyle = isDark
+          ? isMajor
+            ? '#242429'
+            : '#1a1a1e'
+          : isMajor
+            ? '#e4e4e7'
+            : '#f4f4f5';
         ctx.lineWidth = 1;
         ctx.stroke();
       }
     }
 
-    // 3. Uploaded Background PDF / Drone Image (with rotation support)
+    // 3. Uploaded Background PDF / Drone Image (strict 1:1 naturalWidth/Height * mmPerPixel)
     if (bgImage && loadedBgImgRef.current) {
       const img = loadedBgImgRef.current;
       const topLeft = worldToScreen({ x: bgImage.offsetX, y: bgImage.offsetY });
-      const drawW = img.naturalWidth * bgImage.mmPerPixel * view.pxPerMm;
-      const drawH = img.naturalHeight * bgImage.mmPerPixel * view.pxPerMm;
+      const drawW = bgImage.naturalWidth * bgImage.mmPerPixel * view.pxPerMm;
+      const drawH = bgImage.naturalHeight * bgImage.mmPerPixel * view.pxPerMm;
       ctx.save();
       ctx.globalAlpha = bgImage.opacity;
       ctx.translate(topLeft.x, topLeft.y);
@@ -723,11 +1201,11 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
         ctx.lineTo(pt.x, pt.y);
       }
       ctx.closePath();
-      ctx.fillStyle = 'rgba(226, 232, 240, 0.55)';
+      ctx.fillStyle = isDark ? 'rgba(39, 39, 42, 0.72)' : 'rgba(226, 232, 240, 0.55)';
       ctx.fill();
 
       ctx.setLineDash([10, 8]);
-      ctx.strokeStyle = '#94a3b8';
+      ctx.strokeStyle = isDark ? '#52525b' : '#94a3b8';
       ctx.lineWidth = 1.25;
       drawPolylineWorld(
         ctx,
@@ -749,7 +1227,7 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
       ctx.stroke();
       ctx.setLineDash([]);
 
-      ctx.strokeStyle = '#334155';
+      ctx.strokeStyle = isDark ? '#71717a' : '#334155';
       ctx.lineWidth = 2;
       for (const poly of DEMO_ROAD_POLYLINES) {
         drawPolylineWorld(ctx, poly, worldToScreen);
@@ -760,9 +1238,9 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
         const tl = worldToScreen({ x: pillar.x, y: pillar.y });
         const pw = pillar.w * view.pxPerMm;
         const ph = pillar.h * view.pxPerMm;
-        ctx.fillStyle = '#475569';
+        ctx.fillStyle = isDark ? '#52525b' : '#475569';
         ctx.fillRect(tl.x, tl.y, pw, ph);
-        ctx.strokeStyle = '#0f172a';
+        ctx.strokeStyle = isDark ? '#a1a1aa' : '#0f172a';
         ctx.lineWidth = 1;
         ctx.strokeRect(tl.x, tl.y, pw, ph);
       }
@@ -770,7 +1248,7 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
       const drawDimLine = (a: Point2D, b: Point2D, label: string, vertical = false) => {
         const sa = worldToScreen(a);
         const sb = worldToScreen(b);
-        ctx.strokeStyle = '#64748b';
+        ctx.strokeStyle = isDark ? '#71717a' : '#64748b';
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(sa.x, sa.y);
@@ -778,6 +1256,7 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
         ctx.stroke();
 
         ctx.font = '600 11px "JetBrains Mono", monospace';
+        ctx.fillStyle = isDark ? '#a1a1aa' : '#475569';
         ctx.textAlign = 'center';
         const mx = (sa.x + sb.x) / 2;
         const my = (sa.y + sb.y) / 2;
@@ -847,21 +1326,75 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
         const isSel = obs.id === selectedObstacleId;
 
         if (obs.kind === 'wall' && obs.points && obs.points.length >= 2) {
-          const thickPx = Math.max(4, (obs.thicknessMm ?? 280) * view.pxPerMm);
-          ctx.lineCap = 'square';
+          const bStyle = inferBarrierStyle(obs);
+          const thickPx = Math.max(4, (obs.thicknessMm ?? 220) * view.pxPerMm);
+          ctx.lineCap = bStyle === 'guardrail' ? 'round' : 'square';
           ctx.lineJoin = 'miter';
           drawPolylineWorld(ctx, obs.points, worldToScreen);
           if (isSel) {
             ctx.strokeStyle = '#0284c7';
-            ctx.lineWidth = thickPx + 4;
+            ctx.lineWidth = thickPx + 5;
             ctx.stroke();
           }
-          ctx.strokeStyle = isHit ? '#dc2626' : '#334155';
-          ctx.lineWidth = thickPx;
-          ctx.stroke();
-          ctx.strokeStyle = isHit ? '#fecaca' : '#cbd5e1';
-          ctx.lineWidth = Math.max(1.5, thickPx * 0.35);
-          ctx.stroke();
+
+          if (bStyle === 'curb') {
+            // Concrete Curb (縁石): double bevel concrete line
+            ctx.strokeStyle = isHit ? '#dc2626' : '#64748b';
+            ctx.lineWidth = thickPx;
+            ctx.stroke();
+            ctx.strokeStyle = isHit ? '#fecaca' : '#e2e8f0';
+            ctx.lineWidth = Math.max(1.8, thickPx * 0.55);
+            ctx.stroke();
+          } else if (bStyle === 'guardrail') {
+            // Roadside Guardrail (ガードレール): crisp white steel rail + posts & amber reflectors
+            ctx.strokeStyle = isHit ? '#dc2626' : '#334155';
+            ctx.lineWidth = thickPx + 1;
+            ctx.stroke();
+            ctx.strokeStyle = isHit ? '#fecaca' : '#ffffff';
+            ctx.lineWidth = Math.max(2, thickPx * 0.62);
+            ctx.stroke();
+            // Draw steel posts every ~2.0m along guardrail segments
+            for (let i = 0; i < obs.points.length - 1; i++) {
+              const a = obs.points[i];
+              const b = obs.points[i + 1];
+              const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+              const posts = Math.max(2, Math.floor(segLen / 2000) + 1);
+              for (let p = 0; p < posts; p++) {
+                const t = p / Math.max(1, posts - 1);
+                const sp = worldToScreen({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+                ctx.beginPath();
+                ctx.arc(sp.x, sp.y, Math.max(2.2, thickPx * 0.45), 0, Math.PI * 2);
+                ctx.fillStyle = p % 2 === 0 ? '#f59e0b' : '#475569';
+                ctx.fill();
+                ctx.strokeStyle = '#1e293b';
+                ctx.lineWidth = 0.8;
+                ctx.stroke();
+              }
+            }
+          } else {
+            // Architectural Wall (壁)
+            ctx.strokeStyle = isHit ? '#dc2626' : '#334155';
+            ctx.lineWidth = thickPx;
+            ctx.stroke();
+            ctx.strokeStyle = isHit ? '#fecaca' : '#cbd5e1';
+            ctx.lineWidth = Math.max(1.5, thickPx * 0.35);
+            ctx.stroke();
+          }
+
+          // Segment length readout when selected
+          if (isSel && view.pxPerMm > 0.008) {
+            const totalM = (getPolylineLengthMm(obs.points) / 1000).toFixed(2);
+            const c = worldToScreen(getPolylineCentroid(obs.points));
+            ctx.font = '600 10px "JetBrains Mono", monospace';
+            const lbl = `${BARRIER_STYLE_PRESETS[bStyle].labelJp} ${totalM}m`;
+            const tw = ctx.measureText(lbl).width;
+            ctx.fillStyle = 'rgba(15, 23, 42, 0.86)';
+            ctx.fillRect(c.x - tw / 2 - 4, c.y + 8, tw + 8, 16);
+            ctx.fillStyle = '#ffffff';
+            ctx.textAlign = 'center';
+            ctx.fillText(lbl, c.x, c.y + 19);
+            ctx.textAlign = 'left';
+          }
 
           if (isHit) {
             const mp = worldToScreen(obs.points[0]);
@@ -946,6 +1479,7 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
         // Draw Interactive Drag Handles for Selected Obstacle
         if (isSel && toolMode === 'select') {
           if (obs.kind === 'wall' && obs.points) {
+            // Vertex handles
             for (const pt of obs.points) {
               const s = worldToScreen(pt);
               ctx.fillStyle = '#0284c7';
@@ -956,6 +1490,41 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
               ctx.fill();
               ctx.stroke();
             }
+            // Midpoint "+" insert-vertex handles on each segment
+            for (let i = 0; i < obs.points.length - 1; i++) {
+              const midW = {
+                x: (obs.points[i].x + obs.points[i + 1].x) / 2,
+                y: (obs.points[i].y + obs.points[i + 1].y) / 2,
+              };
+              const sm = worldToScreen(midW);
+              ctx.fillStyle = '#ffffff';
+              ctx.strokeStyle = '#0284c7';
+              ctx.lineWidth = 1.4;
+              ctx.beginPath();
+              ctx.arc(sm.x, sm.y, 4.5, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+            }
+            // Rotation handle extending above wall centroid
+            const centW = getPolylineCentroid(obs.points);
+            const rotWorld = { x: centW.x, y: centW.y - Math.max(1600, 32 / view.pxPerMm) };
+            const sc = worldToScreen(centW);
+            const sr = worldToScreen(rotWorld);
+            ctx.beginPath();
+            ctx.setLineDash([3, 3]);
+            ctx.moveTo(sc.x, sc.y);
+            ctx.lineTo(sr.x, sr.y);
+            ctx.strokeStyle = '#0ea5e9';
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.arc(sr.x, sr.y, 6, 0, Math.PI * 2);
+            ctx.fillStyle = '#0ea5e9';
+            ctx.fill();
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
           } else if (obs.kind === 'building' && obs.center) {
             const hw = (obs.widthMm ?? 3000) / 2;
             const hd = (obs.depthMm ?? 2500) / 2;
@@ -1014,31 +1583,40 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
       ctx.restore();
     }
 
-    // 5. Swept Area Polygon (20% uniform fill)
+    // 5. Swept Area Polygon (20% uniform fill — cached across playback frames & hover)
+    const staticViewKey = `${w}x${h}|${view.centerX.toFixed(2)}|${view.centerY.toFixed(2)}|${view.pxPerMm.toFixed(6)}`;
     if (layers.sweptArea && simulation.frames.length > 0) {
       if (!offscreenRef.current) offscreenRef.current = document.createElement('canvas');
       const off = offscreenRef.current;
-      if (off.width !== w || off.height !== h) {
-        off.width = w;
-        off.height = h;
-      }
-      const octx = off.getContext('2d');
-      if (octx) {
-        octx.clearRect(0, 0, w, h);
-        octx.fillStyle = '#0284c7';
-        for (const frame of simulation.frames) {
-          drawPolylineWorld(octx, frame.tractorPoly.corners, worldToScreen, true);
-          octx.fill();
-          if (frame.trailerPoly) {
-            drawPolylineWorld(octx, frame.trailerPoly.corners, worldToScreen, true);
-            octx.fill();
-          }
+      const needsSweptRedraw =
+        sweptCacheMetaRef.current.sim !== simulation ||
+        sweptCacheMetaRef.current.key !== staticViewKey ||
+        off.width !== w ||
+        off.height !== h;
+      if (needsSweptRedraw) {
+        if (off.width !== w || off.height !== h) {
+          off.width = w;
+          off.height = h;
         }
-        ctx.save();
-        ctx.globalAlpha = 0.2;
-        ctx.drawImage(off, 0, 0);
-        ctx.restore();
+        const octx = off.getContext('2d');
+        if (octx) {
+          octx.clearRect(0, 0, w, h);
+          octx.fillStyle = '#0284c7';
+          for (const frame of simulation.frames) {
+            drawPolylineWorld(octx, frame.tractorPoly.corners, worldToScreen, true);
+            octx.fill();
+            if (frame.trailerPoly) {
+              drawPolylineWorld(octx, frame.trailerPoly.corners, worldToScreen, true);
+              octx.fill();
+            }
+          }
+          sweptCacheMetaRef.current = { key: staticViewKey, sim: simulation };
+        }
       }
+      ctx.save();
+      ctx.globalAlpha = 0.2;
+      ctx.drawImage(off, 0, 0);
+      ctx.restore();
     }
 
     // 6. Tire Tracks
@@ -1080,55 +1658,75 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
       ctx.restore();
     }
 
-    // 8. Exact Outer Body Envelope
+    // 8. Exact Outer Body Envelope (cached across playback frames & hover)
     if (layers.outerBody && simulation.frames.length > 0) {
       if (!offscreenOutlineRef.current) offscreenOutlineRef.current = document.createElement('canvas');
       const outOff = offscreenOutlineRef.current;
-      if (outOff.width !== w || outOff.height !== h) {
-        outOff.width = w;
-        outOff.height = h;
-      }
-      const bctx = outOff.getContext('2d');
-      if (bctx) {
-        bctx.clearRect(0, 0, w, h);
-        bctx.globalCompositeOperation = 'source-over';
-        bctx.fillStyle = '#dc2626';
-        bctx.strokeStyle = '#dc2626';
-        bctx.lineWidth = 4;
-        bctx.lineJoin = 'round';
-        for (const frame of simulation.frames) {
-          drawPolylineWorld(bctx, frame.tractorPoly.corners, worldToScreen, true);
-          bctx.fill();
-          bctx.stroke();
-          if (frame.trailerPoly) {
-            drawPolylineWorld(bctx, frame.trailerPoly.corners, worldToScreen, true);
+      const needsOutlineRedraw =
+        outlineCacheMetaRef.current.sim !== simulation ||
+        outlineCacheMetaRef.current.key !== staticViewKey ||
+        outOff.width !== w ||
+        outOff.height !== h;
+      if (needsOutlineRedraw) {
+        if (outOff.width !== w || outOff.height !== h) {
+          outOff.width = w;
+          outOff.height = h;
+        }
+        const bctx = outOff.getContext('2d');
+        if (bctx) {
+          bctx.clearRect(0, 0, w, h);
+          bctx.globalCompositeOperation = 'source-over';
+          bctx.fillStyle = '#dc2626';
+          bctx.strokeStyle = '#dc2626';
+          bctx.lineWidth = 4;
+          bctx.lineJoin = 'round';
+          for (const frame of simulation.frames) {
+            drawPolylineWorld(bctx, frame.tractorPoly.corners, worldToScreen, true);
             bctx.fill();
             bctx.stroke();
+            if (frame.trailerPoly) {
+              drawPolylineWorld(bctx, frame.trailerPoly.corners, worldToScreen, true);
+              bctx.fill();
+              bctx.stroke();
+            }
           }
-        }
-        bctx.globalCompositeOperation = 'destination-out';
-        bctx.fillStyle = '#000000';
-        for (const frame of simulation.frames) {
-          drawPolylineWorld(bctx, frame.tractorPoly.corners, worldToScreen, true);
-          bctx.fill();
-          if (frame.trailerPoly) {
-            drawPolylineWorld(bctx, frame.trailerPoly.corners, worldToScreen, true);
+          bctx.globalCompositeOperation = 'destination-out';
+          bctx.fillStyle = '#000000';
+          for (const frame of simulation.frames) {
+            drawPolylineWorld(bctx, frame.tractorPoly.corners, worldToScreen, true);
             bctx.fill();
+            if (frame.trailerPoly) {
+              drawPolylineWorld(bctx, frame.trailerPoly.corners, worldToScreen, true);
+              bctx.fill();
+            }
           }
+          bctx.globalCompositeOperation = 'source-over';
+          outlineCacheMetaRef.current = { key: staticViewKey, sim: simulation };
         }
-        bctx.globalCompositeOperation = 'source-over';
-        ctx.drawImage(outOff, 0, 0);
       }
+      ctx.drawImage(outOff, 0, 0);
     }
 
-    // 9. Ghost Frames & Start/End/Active Vehicles
+    // 9. APS-JK Style Stepped Red Vehicle Outlines & Start/End/Active Vehicles
     if (simulation.frames.length > 0) {
-      if (layers.ghostFrames && simulation.frames.length > 10) {
-        const fractions = [0.22, 0.45, 0.68, 0.85];
-        for (const frac of fractions) {
-          const idx = Math.floor((simulation.frames.length - 1) * frac);
-          drawDetailedVehicle(ctx, simulation.frames[idx], specs, worldToScreen, view.pxPerMm, 'ghost');
+      if (layers.ghostFrames && simulation.frames.length > 6) {
+        const stepCount = Math.min(14, Math.max(8, Math.round(simulation.totalDistanceMm / 3400)));
+        ctx.save();
+        ctx.strokeStyle = 'rgba(220, 38, 38, 0.72)';
+        ctx.lineWidth = 1.15;
+        ctx.lineJoin = 'miter';
+        for (let s = 1; s < stepCount; s++) {
+          const idx = Math.floor((simulation.frames.length - 1) * (s / stepCount));
+          const fr = simulation.frames[idx];
+          if (!fr) continue;
+          drawPolylineWorld(ctx, fr.tractorPoly.corners, worldToScreen, true);
+          ctx.stroke();
+          if (fr.trailerPoly) {
+            drawPolylineWorld(ctx, fr.trailerPoly.corners, worldToScreen, true);
+            ctx.stroke();
+          }
         }
+        ctx.restore();
       }
 
       drawDetailedVehicle(ctx, simulation.frames[0], specs, worldToScreen, view.pxPerMm, 'start');
@@ -1144,7 +1742,225 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
       }
 
       const clampedIdx = Math.max(0, Math.min(simulation.frames.length - 1, currentFrameIndex));
-      drawDetailedVehicle(ctx, simulation.frames[clampedIdx], specs, worldToScreen, view.pxPerMm, 'active');
+      const activeFrame = simulation.frames[clampedIdx];
+      drawDetailedVehicle(ctx, activeFrame, specs, worldToScreen, view.pxPerMm, 'active');
+
+      // 9b. 2D CAD BESS / Heavy Cabinet Cargo Overlay on Trailer or Flatbed
+      const activeStyle = inferVehicleBodyStyle(specs);
+      if (cargo.enabled && activeStyle !== 'crane') {
+        const halfL = cargo.lengthMm / 2;
+        const halfW = cargo.widthMm / 2;
+        const origin = activeFrame.trailerPoly ? activeFrame.kingpin : activeFrame.tractorRearAxle;
+        const ang = activeFrame.trailerPoly ? activeFrame.trailerAngle : activeFrame.tractorAngle;
+        const centerLocalX = activeFrame.trailerPoly
+          ? specs.trailerFrontOverhang - specs.trailerLength / 2
+          : specs.tractorWheelbase * 0.25;
+        const cos = Math.cos(ang);
+        const sin = Math.sin(ang);
+        const toCargoWorld = (lx: number, ly: number): Point2D => ({
+          x: origin.x + lx * cos - ly * sin,
+          y: origin.y + lx * sin + ly * cos,
+        });
+        const corners = [
+          toCargoWorld(centerLocalX + halfL, -halfW),
+          toCargoWorld(centerLocalX + halfL, halfW),
+          toCargoWorld(centerLocalX - halfL, halfW),
+          toCargoWorld(centerLocalX - halfL, -halfW),
+        ];
+        ctx.save();
+        drawPolylineWorld(ctx, corners, worldToScreen, true);
+        ctx.fillStyle = 'rgba(14, 165, 233, 0.34)';
+        ctx.fill();
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+
+        // Diagonal lashing X lines + weight label
+        const sc = corners.map(worldToScreen);
+        ctx.beginPath();
+        ctx.moveTo(sc[0].x, sc[0].y);
+        ctx.lineTo(sc[2].x, sc[2].y);
+        ctx.moveTo(sc[1].x, sc[1].y);
+        ctx.lineTo(sc[3].x, sc[3].y);
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.55)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        const mid = worldToScreen(toCargoWorld(centerLocalX, 0));
+        ctx.font = '700 10px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = isDark ? '#f8fafc' : '#0f172a';
+        ctx.fillText(`BESS ${cargo.weightTon.toFixed(1)}t`, mid.x, mid.y);
+        ctx.restore();
+      }
+
+      // 9c. 2D CAD Mobile Crane Outriggers, Working Radius, Slewed Boom & Suspended BESS
+      if (activeStyle === 'crane' && craneLift.workMode) {
+        const liftMetrics = computeCraneLiftMetrics(craneLift, cargo, specs);
+        const cos = Math.cos(activeFrame.tractorAngle);
+        const sin = Math.sin(activeFrame.tractorAngle);
+        const toCraneWorld = (lx: number, ly: number): Point2D => ({
+          x: activeFrame.tractorRearAxle.x + lx * cos - ly * sin,
+          y: activeFrame.tractorRearAxle.y + lx * sin + ly * cos,
+        });
+
+        const pivotW = toCraneWorld(specs.tractorWheelbase * 0.36, 0);
+        const pivotS = worldToScreen(pivotW);
+        const radiusPx = liftMetrics.workingRadiusM * 1000 * view.pxPerMm;
+        const ringColor = !liftMetrics.isSafe
+          ? '#ef4444'
+          : liftMetrics.utilizationPct >= 80
+          ? '#f59e0b'
+          : '#2563eb';
+
+        ctx.save();
+        // Working radius circle
+        ctx.beginPath();
+        ctx.arc(pivotS.x, pivotS.y, Math.max(8, radiusPx), 0, Math.PI * 2);
+        ctx.fillStyle = !liftMetrics.isSafe
+          ? 'rgba(239, 68, 68, 0.08)'
+          : 'rgba(37, 99, 235, 0.08)';
+        ctx.fill();
+        ctx.strokeStyle = ringColor;
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([6, 4]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // 4 Extended Outrigger H-Beams & Steel Mats (敷鉄板)
+        const halfSpanMm = craneLift.outriggerSpanMm / 2;
+        const oxFront = specs.tractorWheelbase + Math.min(1200, specs.tractorFrontOverhang * 0.3);
+        const oxRear = -Math.min(1700, specs.tractorRearOverhang * 0.55);
+        for (const ox of [oxFront, oxRear]) {
+          const pL = worldToScreen(toCraneWorld(ox, -halfSpanMm));
+          const pR = worldToScreen(toCraneWorld(ox, halfSpanMm));
+          ctx.beginPath();
+          ctx.moveTo(pL.x, pL.y);
+          ctx.lineTo(pR.x, pR.y);
+          ctx.strokeStyle = '#eab308';
+          ctx.lineWidth = Math.max(2.5, 360 * view.pxPerMm);
+          ctx.stroke();
+
+          for (const side of [-1, 1]) {
+            const matCenter = toCraneWorld(ox, side * halfSpanMm);
+            const matPts = [
+              { x: matCenter.x - 725, y: matCenter.y - 725 },
+              { x: matCenter.x + 725, y: matCenter.y - 725 },
+              { x: matCenter.x + 725, y: matCenter.y + 725 },
+              { x: matCenter.x - 725, y: matCenter.y + 725 },
+            ];
+            drawPolylineWorld(ctx, matPts, worldToScreen, true);
+            ctx.fillStyle = 'rgba(71, 85, 105, 0.48)';
+            ctx.fill();
+            ctx.strokeStyle = '#f59e0b';
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+          }
+        }
+
+        // Slewed Telescopic Boom Projection Line
+        const slewTotal = activeFrame.tractorAngle + (craneLift.slewAngleDeg * Math.PI) / 180;
+        const tipW = {
+          x: pivotW.x + Math.cos(slewTotal) * liftMetrics.workingRadiusM * 1000,
+          y: pivotW.y + Math.sin(slewTotal) * liftMetrics.workingRadiusM * 1000,
+        };
+        const tipS = worldToScreen(tipW);
+        ctx.beginPath();
+        ctx.moveTo(pivotS.x, pivotS.y);
+        ctx.lineTo(tipS.x, tipS.y);
+        ctx.strokeStyle = '#eab308';
+        ctx.lineWidth = Math.max(4, 620 * view.pxPerMm);
+        ctx.lineCap = 'round';
+        ctx.stroke();
+        ctx.strokeStyle = '#18181b';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        // Suspended BESS Cargo Outline at Hook Tip
+        if (cargo.enabled) {
+          const halfL = cargo.lengthMm / 2;
+          const halfW = cargo.widthMm / 2;
+          const scos = Math.cos(slewTotal);
+          const ssin = Math.sin(slewTotal);
+          const bPts = [
+            { x: tipW.x + halfL * scos - -halfW * ssin, y: tipW.y + halfL * ssin + -halfW * scos },
+            { x: tipW.x + halfL * scos - halfW * ssin, y: tipW.y + halfL * ssin + halfW * scos },
+            { x: tipW.x + -halfL * scos - halfW * ssin, y: tipW.y + -halfL * ssin + halfW * scos },
+            { x: tipW.x + -halfL * scos - -halfW * ssin, y: tipW.y + -halfL * ssin + -halfW * scos },
+          ];
+          drawPolylineWorld(ctx, bPts, worldToScreen, true);
+          ctx.fillStyle = 'rgba(14, 165, 233, 0.36)';
+          ctx.fill();
+          ctx.strokeStyle = '#facc15';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+
+        // Compact Radius & Load Utilization Callout
+        ctx.font = '600 10px "JetBrains Mono", monospace';
+        ctx.fillStyle = ringColor;
+        ctx.textAlign = 'left';
+        ctx.fillText(
+          `R=${liftMetrics.workingRadiusM.toFixed(1)}m • ${liftMetrics.utilizationPct}% (${liftMetrics.totalSuspendedTon.toFixed(1)}t/${liftMetrics.ratedLoadTon.toFixed(1)}t)`,
+          tipS.x + 10,
+          tipS.y - 8
+        );
+        ctx.restore();
+      }
+    }
+
+    // 9d. 2D Terrain Slope Grade Indicator & Ramp Boundary Contours
+    if (terrainSlope.enabled) {
+      const dirRad = (terrainSlope.directionDeg * Math.PI) / 180;
+      const ux = Math.cos(dirRad);
+      const uy = Math.sin(dirRad);
+      const px = -uy;
+      const py = ux;
+      const startMm = terrainSlope.rampStartMm;
+      const endMm = terrainSlope.rampStartMm + (terrainSlope.rampLengthMm || 20000);
+      const halfSpanMm = 28000;
+
+      ctx.save();
+      ctx.strokeStyle = isDark ? 'rgba(96, 165, 250, 0.45)' : 'rgba(37, 99, 235, 0.4)';
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([8, 6]);
+      for (const sDist of [startMm, endMm]) {
+        const a = worldToScreen({
+          x: ux * sDist - px * halfSpanMm,
+          y: uy * sDist - py * halfSpanMm,
+        });
+        const b = worldToScreen({
+          x: ux * sDist + px * halfSpanMm,
+          y: uy * sDist + py * halfSpanMm,
+        });
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+
+      // Uphill grade arrow at ramp midpoint
+      const midDist = (startMm + endMm) / 2;
+      const arrStart = worldToScreen({ x: ux * (midDist - 2500), y: uy * (midDist - 2500) });
+      const arrEnd = worldToScreen({ x: ux * (midDist + 2500), y: uy * (midDist + 2500) });
+      ctx.beginPath();
+      ctx.moveTo(arrStart.x, arrStart.y);
+      ctx.lineTo(arrEnd.x, arrEnd.y);
+      ctx.strokeStyle = '#2563EB';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.font = '600 10px "JetBrains Mono", monospace';
+      ctx.fillStyle = '#2563EB';
+      ctx.textAlign = 'left';
+      ctx.fillText(
+        `SLOPE ${terrainSlope.gradePercent >= 0 ? '+' : ''}${terrainSlope.gradePercent.toFixed(1)}%`,
+        arrEnd.x + 6,
+        arrEnd.y
+      );
+      ctx.restore();
     }
 
     // 10. Kinematic Violations Overlay
@@ -1196,27 +2012,72 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
           ctx.stroke();
         }
         ctx.setLineDash([]);
+
+        // Directional arrowheads along the smooth path (green = forward, orange = reverse)
+        const arrowStep = Math.max(18, Math.floor(simulation.smoothPath.length / 14));
+        for (let i = Math.floor(arrowStep / 2); i < simulation.smoothPath.length - 1; i += arrowStep) {
+          const p1 = worldToScreen(simulation.smoothPath[i - 1]);
+          const p2 = worldToScreen(simulation.smoothPath[i]);
+          const segLen = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+          if (segLen < 0.5) continue;
+          const ang = Math.atan2(p2.y - p1.y, p2.x - p1.x);
+          const sz = 6.5;
+          ctx.beginPath();
+          ctx.moveTo(p2.x, p2.y);
+          ctx.lineTo(p2.x - sz * Math.cos(ang - 0.55), p2.y - sz * Math.sin(ang - 0.55));
+          ctx.lineTo(p2.x - sz * Math.cos(ang + 0.55), p2.y - sz * Math.sin(ang + 0.55));
+          ctx.closePath();
+          ctx.fillStyle = simulation.smoothPath[i].reverse ? '#ea580c' : '#059669';
+          ctx.fill();
+        }
       }
 
       if (toolMode === 'draw' && hoverWorld && waypoints.length > 0) {
+        const previewGear = autoSwitchGear
+          ? resolveAutoGearForNextPoint(waypoints, hoverWorld, drawReverseMode)
+          : { reverse: drawReverseMode, autoFlipped: false };
         const lastWp = worldToScreen(waypoints[waypoints.length - 1]);
         const cur = worldToScreen(hoverWorld);
         ctx.beginPath();
         ctx.setLineDash([5, 5]);
         ctx.moveTo(lastWp.x, lastWp.y);
         ctx.lineTo(cur.x, cur.y);
-        ctx.strokeStyle = drawReverseMode ? '#ea580c' : '#0284c7';
-        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = previewGear.reverse ? '#ea580c' : '#059669';
+        ctx.lineWidth = previewGear.autoFlipped ? 2.2 : 1.5;
         ctx.stroke();
         ctx.setLineDash([]);
+
+        if (previewGear.autoFlipped) {
+          const badge = previewGear.reverse ? '↻ Tự chuyển LÙI / 後退' : '↻ Tự chuyển TIẾN / 前進';
+          ctx.font = '600 10px "JetBrains Mono", monospace';
+          const bw = ctx.measureText(badge).width;
+          const midX = (lastWp.x + cur.x) / 2;
+          const midY = (lastWp.y + cur.y) / 2;
+          ctx.fillStyle = previewGear.reverse ? '#ea580c' : '#059669';
+          ctx.fillRect(midX - bw / 2 - 5, midY - 11, bw + 10, 17);
+          ctx.fillStyle = '#ffffff';
+          ctx.textAlign = 'center';
+          ctx.fillText(badge, midX, midY + 1);
+          ctx.textAlign = 'left';
+        }
       }
 
       waypoints.forEach((wp, idx) => {
         const sp = worldToScreen(wp);
         const isSel = wp.id === selectedWaypointId;
+        const nextWp = idx + 1 < waypoints.length ? waypoints[idx + 1] : null;
+        const prevEdgeRev = idx > 0 ? Boolean(wp.reverse) : nextWp ? Boolean(nextWp.reverse) : Boolean(wp.reverse);
+        const isGearSwitchCusp = Boolean(idx > 0 && nextWp && prevEdgeRev !== Boolean(nextWp.reverse));
+
         ctx.beginPath();
-        ctx.arc(sp.x, sp.y, isSel ? 7 : 5.5, 0, Math.PI * 2);
-        ctx.fillStyle = wp.reverse ? '#ea580c' : '#059669';
+        ctx.arc(sp.x, sp.y, isSel ? 7 : isGearSwitchCusp ? 6.5 : 5.5, 0, Math.PI * 2);
+        ctx.fillStyle = isGearSwitchCusp
+          ? nextWp!.reverse
+            ? '#ea580c'
+            : '#059669'
+          : wp.reverse
+          ? '#ea580c'
+          : '#059669';
         ctx.fill();
         ctx.strokeStyle = isSel ? '#0f172a' : '#ffffff';
         ctx.lineWidth = isSel ? 2.5 : 1.5;
@@ -1226,6 +2087,16 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
         ctx.fillStyle = '#0f172a';
         ctx.textAlign = 'left';
         ctx.fillText(`P${idx + 1}${wp.reverse ? '(R)' : ''}`, sp.x + 9, sp.y - 6);
+
+        if (isGearSwitchCusp && nextWp) {
+          const tag = nextWp.reverse ? '↻ LÙI / 後退' : '↻ TIẾN / 前進';
+          ctx.font = '600 10px "JetBrains Mono", monospace';
+          const tw = ctx.measureText(tag).width;
+          ctx.fillStyle = nextWp.reverse ? '#ea580c' : '#059669';
+          ctx.fillRect(sp.x + 9, sp.y + 4, tw + 8, 16);
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText(tag, sp.x + 13, sp.y + 15);
+        }
       });
       ctx.restore();
     }
@@ -1244,32 +2115,51 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
 
     if (toolMode === 'wall' && draftWallPoints.length > 0) {
       ctx.save();
-      const previewPts = hoverWorld ? [...draftWallPoints, hoverWorld] : draftWallPoints;
+      const lastPt = draftWallPoints[draftWallPoints.length - 1];
+      const snappedHover =
+        hoverWorld && shiftPressed ? snapPointOrtho45(lastPt, hoverWorld) : hoverWorld;
+      const previewPts = snappedHover ? [...draftWallPoints, snappedHover] : draftWallPoints;
+      const preset = BARRIER_STYLE_PRESETS[activeBarrierStyle];
       if (previewPts.length >= 2) {
         drawPolylineWorld(ctx, previewPts, worldToScreen);
-        ctx.strokeStyle = '#0284c7';
-        ctx.lineWidth = Math.max(4, 280 * view.pxPerMm);
-        ctx.setLineDash([6, 4]);
+        ctx.strokeStyle = activeBarrierStyle === 'guardrail' ? '#0284c7' : '#0369a1';
+        ctx.lineWidth = Math.max(4, preset.defaultThicknessMm * view.pxPerMm);
+        ctx.setLineDash([7, 4]);
         ctx.stroke();
         ctx.setLineDash([]);
       }
-      for (const dp of draftWallPoints) {
-        const s = worldToScreen(dp);
+      for (let i = 0; i < draftWallPoints.length; i++) {
+        const s = worldToScreen(draftWallPoints[i]);
         ctx.beginPath();
-        ctx.arc(s.x, s.y, 4.5, 0, Math.PI * 2);
-        ctx.fillStyle = '#0284c7';
+        ctx.arc(s.x, s.y, i === 0 ? 5.5 : 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = i === 0 ? '#059669' : '#0284c7';
         ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
       }
-      ctx.restore();
-    }
-
-    if (draftFreehandWall.length > 1) {
-      ctx.save();
-      drawPolylineWorld(ctx, draftFreehandWall, worldToScreen);
-      ctx.strokeStyle = '#0284c7';
-      ctx.lineWidth = Math.max(4, 280 * view.pxPerMm);
-      ctx.lineCap = 'round';
-      ctx.stroke();
+      // Live CAD Rubber-band Segment Length & Angle Readout
+      if (snappedHover) {
+        const dx = snappedHover.x - lastPt.x;
+        const dy = snappedHover.y - lastPt.y;
+        const segMm = Math.hypot(dx, dy);
+        if (segMm > 60) {
+          const angDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
+          const sA = worldToScreen(lastPt);
+          const sB = worldToScreen(snappedHover);
+          const mx = (sA.x + sB.x) / 2;
+          const my = (sA.y + sB.y) / 2;
+          const readout = `${(segMm / 1000).toFixed(2)}m (${Math.round(segMm)}mm) | ${angDeg.toFixed(1)}°${shiftPressed ? ' [ORTHO]' : ''}`;
+          ctx.font = '600 11px "JetBrains Mono", monospace';
+          const tw = ctx.measureText(readout).width;
+          ctx.fillStyle = '#0f172a';
+          ctx.fillRect(mx - tw / 2 - 6, my - 24, tw + 12, 18);
+          ctx.fillStyle = '#ffffff';
+          ctx.textAlign = 'center';
+          ctx.fillText(readout, mx, my - 11);
+          ctx.textAlign = 'left';
+        }
+      }
       ctx.restore();
     }
 
@@ -1318,10 +2208,14 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
       ctx.restore();
     }
 
-    // 12. Calibration Measurement Line (with live Length & Angle readout)
-    if (toolMode === 'calibrate' && calibPoints.length > 0) {
+    // 12. Calibration / Angle-Alignment Measurement Line
+    if ((toolMode === 'calibrate' || toolMode === 'rotate_align') && calibPoints.length > 0) {
       ctx.save();
-      const ptB = calibPoints.length > 1 ? calibPoints[1] : hoverWorld || calibPoints[0];
+      const rawPtB = calibPoints.length > 1 ? calibPoints[1] : hoverWorld || calibPoints[0];
+      const ptB =
+        calibPoints.length === 1 && shiftPressed
+          ? snapPointOrtho45(calibPoints[0], rawPtB)
+          : rawPtB;
       const sA = worldToScreen(calibPoints[0]);
       const sB = worldToScreen(ptB);
       ctx.beginPath();
@@ -1335,10 +2229,10 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
       const dy = ptB.y - calibPoints[0].y;
       const distMm = Math.hypot(dx, dy);
       const angDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
-      if (distMm > 50) {
+      if (distMm > 10) {
         const mx = (sA.x + sB.x) / 2;
         const my = (sA.y + sB.y) / 2;
-        const txt = `${Math.round(distMm).toLocaleString()}mm | ${angDeg.toFixed(1)}°`;
+        const txt = `${(distMm / 1000).toFixed(2)}m (${Math.round(distMm).toLocaleString()}mm) | ${angDeg.toFixed(1)}°`;
         ctx.font = '600 11px "JetBrains Mono", monospace';
         const tw = ctx.measureText(txt).width;
         ctx.fillStyle = '#b45309';
@@ -1361,14 +2255,23 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
       ctx.restore();
     }
 
-    // 13. Scale Bar
-    const targetBarMm = view.pxPerMm < 0.012 ? 10000 : 5000;
+    // 13. Adaptive Nice-Number CAD Scale Bar (1m..200m targeting ~85-150px)
+    const candidateBarsMm = [1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000];
+    let targetBarMm = 10000;
+    for (const c of candidateBarsMm) {
+      const px = c * view.pxPerMm;
+      if (px >= 70 && px <= 190) {
+        targetBarMm = c;
+        break;
+      }
+      if (px < 70) targetBarMm = c;
+    }
     const barPx = targetBarMm * view.pxPerMm;
-    const bx = 18;
-    const by = h - (hideBottomHud ? 18 : 76);
+    const bx = 58;
+    const by = h - 16;
     ctx.save();
-    ctx.strokeStyle = '#334155';
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = isDark ? '#a1a1aa' : '#334155';
+    ctx.lineWidth = 1.75;
     ctx.beginPath();
     ctx.moveTo(bx, by - 5);
     ctx.lineTo(bx, by);
@@ -1376,36 +2279,42 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
     ctx.lineTo(bx + barPx, by - 5);
     ctx.stroke();
     ctx.font = '500 11px "JetBrains Mono", monospace';
-    ctx.fillStyle = '#334155';
+    ctx.fillStyle = isDark ? '#a1a1aa' : '#334155';
     ctx.textAlign = 'left';
     ctx.fillText(`${targetBarMm / 1000}m (${targetBarMm.toLocaleString()}mm)`, bx, by - 8);
     ctx.restore();
 
     ctx.restore();
   }, [
+    theme,
     canvasSize,
     view,
     layers,
     bgImage,
+    bgImgVersion,
     cadDrawing,
     obstacles,
     collisions,
     selectedObstacleId,
     freehandStroke,
     draftWallPoints,
-    draftFreehandWall,
+    activeBarrierStyle,
+    shiftPressed,
     draftBuildingRect,
     draftCircleObs,
     simulation,
     specs,
+    cargo,
+    craneLift,
+    terrainSlope,
     waypoints,
     selectedWaypointId,
     toolMode,
     hoverWorld,
     drawReverseMode,
+    autoSwitchGear,
     calibPoints,
     currentFrameIndex,
-    hideBottomHud,
     worldToScreen,
     screenToWorld,
   ]);
@@ -1418,6 +2327,35 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const local = getCanvasLocal(e);
     const world = screenToWorld(local.x, local.y);
+    setContextMenu(null);
+
+    // Smart CAD Right-Click Handling:
+    // - While drawing wall/curb/guardrail: Right-click finishes the barrier cleanly (AutoCAD UX!)
+    // - While drawing route points: Right-click finishes drawing
+    // - In Select mode: Right-click + drag pans; short Right-click opens CAD Context Menu!
+    if (e.button === 2) {
+      if (toolMode === 'wall') {
+        if (draftWallPoints.length >= 2) {
+          commitDraftWall();
+        } else {
+          setDraftWallPoints([]);
+          onChangeToolMode('select');
+        }
+        return;
+      }
+      if (toolMode === 'draw') {
+        onChangeToolMode('select');
+        return;
+      }
+      e.currentTarget.setPointerCapture(e.pointerId);
+      dragStateRef.current = {
+        type: 'right-pan-or-menu',
+        startScreen: local,
+        startWorld: world,
+        startView: view,
+      };
+      return;
+    }
 
     if (e.button === 1 || spacePressed || toolMode === 'pan') {
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -1432,9 +2370,12 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
 
     if (e.button !== 0) return;
 
-    if (toolMode === 'calibrate') {
-      if (calibPoints.length < 2) {
-        setCalibPoints((prev) => [...prev, world]);
+    if (toolMode === 'calibrate' || toolMode === 'rotate_align') {
+      if (calibPoints.length === 0) {
+        setCalibPoints([world]);
+      } else if (calibPoints.length === 1) {
+        const ptB = e.shiftKey || shiftPressed ? snapPointOrtho45(calibPoints[0], world) : world;
+        setCalibPoints([calibPoints[0], ptB]);
       } else {
         setCalibPoints([world]);
       }
@@ -1442,11 +2383,17 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
     }
 
     if (toolMode === 'draw') {
+      const resolved = autoSwitchGear
+        ? resolveAutoGearForNextPoint(waypoints, world, drawReverseMode)
+        : { reverse: drawReverseMode, autoFlipped: false };
+      if (resolved.autoFlipped) {
+        setDrawReverseMode(resolved.reverse);
+      }
       const nextWp: Waypoint = {
         id: `wp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         x: Math.round(world.x),
         y: Math.round(world.y),
-        reverse: drawReverseMode,
+        reverse: resolved.reverse,
       };
       onChangeWaypoints([...waypoints, nextWp]);
       setSelectedWaypointId(nextWp.id);
@@ -1468,15 +2415,14 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
     }
 
     if (toolMode === 'wall') {
-      e.currentTarget.setPointerCapture(e.pointerId);
-      const pt = { x: Math.round(world.x), y: Math.round(world.y) };
-      draftFreehandWallRef.current = [pt];
-      dragStateRef.current = {
-        type: 'wall-freehand',
-        startScreen: local,
-        startWorld: world,
-        startView: view,
-      };
+      // Pure, crisp CAD polyline vertex placement (no accidental freehand cutoffs!)
+      // Hold Shift for 45/90-deg orthogonal snap
+      const last = draftWallPoints[draftWallPoints.length - 1];
+      const nextPt =
+        last && (e.shiftKey || shiftPressed)
+          ? snapPointOrtho45(last, world)
+          : { x: Math.round(world.x), y: Math.round(world.y) };
+      setDraftWallPoints((prev) => [...prev, nextPt]);
       return;
     }
 
@@ -1515,10 +2461,30 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
     const curSelObs = obstacles.find((o) => o.id === selectedObstacleId);
     if (curSelObs && onChangeObstacles) {
       if (curSelObs.kind === 'wall' && curSelObs.points) {
+        // 1) Check wall rotation handle above centroid
+        const centW = getPolylineCentroid(curSelObs.points);
+        const rotHandleW = { x: centW.x, y: centW.y - Math.max(1600, 32 / view.pxPerMm) };
+        if (Math.hypot(rotHandleW.x - world.x, rotHandleW.y - world.y) <= hitRadiusMm) {
+          onBeginDragHistory?.();
+          e.currentTarget.setPointerCapture(e.pointerId);
+          dragStateRef.current = {
+            type: 'obstacle-rotate-wall',
+            startScreen: local,
+            startWorld: world,
+            startView: view,
+            obstacleId: curSelObs.id,
+            initialObstacle: structuredClone(curSelObs),
+            wallCentroid: centW,
+            wallStartAngle: Math.atan2(world.y - centW.y, world.x - centW.x),
+          };
+          return;
+        }
+        // 2) Check existing vertices
         const vIdx = curSelObs.points.findIndex(
           (p) => Math.hypot(p.x - world.x, p.y - world.y) <= hitRadiusMm
         );
         if (vIdx >= 0) {
+          onBeginDragHistory?.();
           e.currentTarget.setPointerCapture(e.pointerId);
           dragStateRef.current = {
             type: 'obstacle-move-vertex',
@@ -1530,6 +2496,34 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
             initialObstacle: structuredClone(curSelObs),
           };
           return;
+        }
+        // 3) Check segment midpoints to split & insert new corner vertex cleanly
+        for (let i = 0; i < curSelObs.points.length - 1; i++) {
+          const midW = {
+            x: (curSelObs.points[i].x + curSelObs.points[i + 1].x) / 2,
+            y: (curSelObs.points[i].y + curSelObs.points[i + 1].y) / 2,
+          };
+          if (Math.hypot(midW.x - world.x, midW.y - world.y) <= hitRadiusMm * 0.85) {
+            onBeginDragHistory?.();
+            const insertedPts = [...curSelObs.points];
+            insertedPts.splice(i + 1, 0, { x: Math.round(midW.x), y: Math.round(midW.y) });
+            const nextObs: SiteObstacle = { ...curSelObs, points: insertedPts };
+            onChangeObstacles(
+              obstacles.map((o) => (o.id === curSelObs.id ? nextObs : o)),
+              false
+            );
+            e.currentTarget.setPointerCapture(e.pointerId);
+            dragStateRef.current = {
+              type: 'obstacle-move-vertex',
+              startScreen: local,
+              startWorld: world,
+              startView: view,
+              obstacleId: curSelObs.id,
+              vertexIndex: i + 1,
+              initialObstacle: structuredClone(nextObs),
+            };
+            return;
+          }
         }
       } else if (curSelObs.kind === 'building' && curSelObs.center) {
         const hw = (curSelObs.widthMm ?? 3000) / 2;
@@ -1543,6 +2537,7 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
         });
         const rotHandle = toW(0, -hd - 1400);
         if (Math.hypot(rotHandle.x - world.x, rotHandle.y - world.y) <= hitRadiusMm) {
+          onBeginDragHistory?.();
           e.currentTarget.setPointerCapture(e.pointerId);
           dragStateRef.current = {
             type: 'obstacle-rotate-building',
@@ -1556,6 +2551,7 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
         }
         const corners = [toW(-hw, -hd), toW(hw, -hd), toW(hw, hd), toW(-hw, hd)];
         if (corners.some((c) => Math.hypot(c.x - world.x, c.y - world.y) <= hitRadiusMm)) {
+          onBeginDragHistory?.();
           e.currentTarget.setPointerCapture(e.pointerId);
           dragStateRef.current = {
             type: 'obstacle-resize-building',
@@ -1571,6 +2567,7 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
         const r = curSelObs.radiusMm ?? (curSelObs.kind === 'tree' ? 1400 : 250);
         const rHandle = { x: curSelObs.center.x + r, y: curSelObs.center.y };
         if (Math.hypot(rHandle.x - world.x, rHandle.y - world.y) <= hitRadiusMm) {
+          onBeginDragHistory?.();
           e.currentTarget.setPointerCapture(e.pointerId);
           dragStateRef.current = {
             type: 'obstacle-resize-circle',
@@ -1590,6 +2587,7 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
     if (hitWp) {
       setSelectedWaypointId(hitWp.id);
       setSelectedObstacleId(null);
+      onBeginDragHistory?.();
       e.currentTarget.setPointerCapture(e.pointerId);
       dragStateRef.current = {
         type: 'waypoint',
@@ -1605,6 +2603,7 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
     if (hitObs) {
       setSelectedObstacleId(hitObs.id);
       setSelectedWaypointId(null);
+      onBeginDragHistory?.();
       e.currentTarget.setPointerCapture(e.pointerId);
       dragStateRef.current = {
         type: 'obstacle',
@@ -1634,21 +2633,25 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
     setHoverWorld(world);
 
     const drag = dragStateRef.current;
-    if (drag.type === 'pan') {
-      const dx = (local.x - drag.startScreen.x) / drag.startView.pxPerMm;
-      const dy = (local.y - drag.startScreen.y) / drag.startView.pxPerMm;
-      setView({
-        ...drag.startView,
-        centerX: drag.startView.centerX - dx,
-        centerY: drag.startView.centerY - dy,
-      });
+    if (drag.type === 'pan' || drag.type === 'right-pan-or-menu') {
+      const movePx = Math.hypot(local.x - drag.startScreen.x, local.y - drag.startScreen.y);
+      if (drag.type === 'pan' || movePx > 5) {
+        const dx = (local.x - drag.startScreen.x) / drag.startView.pxPerMm;
+        const dy = (local.y - drag.startScreen.y) / drag.startView.pxPerMm;
+        setView({
+          ...drag.startView,
+          centerX: drag.startView.centerX - dx,
+          centerY: drag.startView.centerY - dy,
+        });
+      }
     } else if (drag.type === 'waypoint' && drag.waypointId) {
       onChangeWaypoints(
         waypoints.map((wp) =>
           wp.id === drag.waypointId
             ? { ...wp, x: Math.round(world.x), y: Math.round(world.y) }
             : wp
-        )
+        ),
+        false
       );
     } else if (drag.type === 'obstacle' && drag.obstacleId && drag.initialObstacle && onChangeObstacles) {
       const dx = Math.round(world.x - drag.startWorld.x);
@@ -1670,16 +2673,43 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
             };
           }
           return o;
-        })
+        }),
+        false
       );
     } else if (drag.type === 'obstacle-move-vertex' && drag.obstacleId && drag.vertexIndex !== undefined && onChangeObstacles) {
       onChangeObstacles(
         obstacles.map((o) => {
           if (o.id !== drag.obstacleId || !o.points) return o;
           const nextPts = [...o.points];
-          nextPts[drag.vertexIndex!] = { x: Math.round(world.x), y: Math.round(world.y) };
+          const anchorIdx = drag.vertexIndex! > 0 ? drag.vertexIndex! - 1 : 1;
+          const anchor = nextPts[anchorIdx];
+          const moved =
+            anchor && (e.shiftKey || shiftPressed)
+              ? snapPointOrtho45(anchor, world)
+              : { x: Math.round(world.x), y: Math.round(world.y) };
+          nextPts[drag.vertexIndex!] = moved;
           return { ...o, points: nextPts };
-        })
+        }),
+        false
+      );
+    } else if (
+      drag.type === 'obstacle-rotate-wall' &&
+      drag.obstacleId &&
+      drag.initialObstacle?.points &&
+      drag.wallCentroid &&
+      drag.wallStartAngle !== undefined &&
+      onChangeObstacles
+    ) {
+      const c = drag.wallCentroid;
+      let deltaRad = Math.atan2(world.y - c.y, world.x - c.x) - drag.wallStartAngle;
+      if (e.shiftKey || shiftPressed) {
+        const snapRad = Math.PI / 12; // 15-degree snap when Shift held
+        deltaRad = Math.round(deltaRad / snapRad) * snapRad;
+      }
+      const rotated = rotatePolylineAroundCentroid(drag.initialObstacle.points, deltaRad);
+      onChangeObstacles(
+        obstacles.map((o) => (o.id === drag.obstacleId ? { ...o, points: rotated } : o)),
+        false
       );
     } else if (drag.type === 'obstacle-resize-building' && drag.obstacleId && drag.initialObstacle?.center && onChangeObstacles) {
       const c = drag.initialObstacle.center;
@@ -1697,19 +2727,22 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
                 depthMm: Math.max(600, Math.round(ly * 2)),
               }
             : o
-        )
+        ),
+        false
       );
     } else if (drag.type === 'obstacle-rotate-building' && drag.obstacleId && drag.initialObstacle?.center && onChangeObstacles) {
       const c = drag.initialObstacle.center;
       const nextAngle = Math.atan2(world.y - c.y, world.x - c.x) + Math.PI / 2;
       onChangeObstacles(
-        obstacles.map((o) => (o.id === drag.obstacleId ? { ...o, angleRad: nextAngle } : o))
+        obstacles.map((o) => (o.id === drag.obstacleId ? { ...o, angleRad: nextAngle } : o)),
+        false
       );
     } else if (drag.type === 'obstacle-resize-circle' && drag.obstacleId && drag.initialObstacle?.center && onChangeObstacles) {
       const c = drag.initialObstacle.center;
       const rMm = Math.max(150, Math.round(Math.hypot(world.x - c.x, world.y - c.y)));
       onChangeObstacles(
-        obstacles.map((o) => (o.id === drag.obstacleId ? { ...o, radiusMm: rMm } : o))
+        obstacles.map((o) => (o.id === drag.obstacleId ? { ...o, radiusMm: rMm } : o)),
+        false
       );
     } else if (drag.type === 'freehand') {
       const stroke = freehandStrokeRef.current;
@@ -1719,17 +2752,6 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
         const updated = [...stroke, nextPt];
         freehandStrokeRef.current = updated;
         setFreehandStroke(updated);
-      }
-    } else if (drag.type === 'wall-freehand') {
-      const stroke = draftFreehandWallRef.current;
-      const last = stroke[stroke.length - 1];
-      if (!last || Math.hypot(world.x - last.x, world.y - last.y) >= 180) {
-        const nextPt = { x: Math.round(world.x), y: Math.round(world.y) };
-        const updated = [...stroke, nextPt];
-        draftFreehandWallRef.current = updated;
-        if (Math.hypot(local.x - drag.startScreen.x, local.y - drag.startScreen.y) > 10) {
-          setDraftFreehandWall(updated);
-        }
       }
     } else if (drag.type === 'building') {
       setDraftBuildingRect({ start: drag.startWorld, end: world });
@@ -1747,48 +2769,50 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const drag = dragStateRef.current;
-    if (drag.type === 'freehand') {
+    if (drag.type === 'right-pan-or-menu') {
+      const localUp = getCanvasLocal(e);
+      const movePx = Math.hypot(localUp.x - drag.startScreen.x, localUp.y - drag.startScreen.y);
+      if (movePx <= 5) {
+        const hitRadiusMm = 14 / view.pxPerMm;
+        const hitObs = [...obstacles]
+          .reverse()
+          .find((o) => hitTestObstacle(drag.startWorld, o, hitRadiusMm * 0.6));
+        if (hitObs) {
+          setSelectedObstacleId(hitObs.id);
+          setSelectedWaypointId(null);
+        }
+        setContextMenu({
+          screenX: Math.min(Math.max(12, localUp.x), Math.max(12, canvasSize.width - 230)),
+          screenY: Math.min(Math.max(12, localUp.y), Math.max(12, canvasSize.height - 230)),
+          world: drag.startWorld,
+          obstacleId: hitObs?.id ?? null,
+        });
+      }
+    } else if (drag.type === 'freehand') {
       const raw = freehandStrokeRef.current;
       if (raw.length >= 2) {
         const simplified = simplifyFreehandPath(raw, drawReverseMode, 450, 2200);
         if (simplified.length >= 2) {
-          onChangeWaypoints(simplified);
+          let combined: Waypoint[];
+          if (waypoints.length >= 2) {
+            const lastWp = waypoints[waypoints.length - 1];
+            const distToLast = Math.hypot(simplified[0].x - lastWp.x, simplified[0].y - lastWp.y);
+            const toAppend = distToLast < 1800 ? simplified.slice(1) : simplified;
+            combined = toAppend.length > 0 ? [...waypoints, ...toAppend] : waypoints;
+          } else {
+            combined = simplified;
+          }
+          if (autoSwitchGear) {
+            const auto = assignAutoReverseCusps(combined);
+            combined = auto.waypoints;
+            const lastGear = combined[combined.length - 1]?.reverse ?? drawReverseMode;
+            setDrawReverseMode(lastGear);
+          }
+          onChangeWaypoints(combined);
         }
       }
       freehandStrokeRef.current = [];
       setFreehandStroke([]);
-    } else if (drag.type === 'wall-freehand') {
-      const screenDist = Math.hypot(
-        e.clientX - e.currentTarget.getBoundingClientRect().left - drag.startScreen.x,
-        e.clientY - e.currentTarget.getBoundingClientRect().top - drag.startScreen.y
-      );
-      const raw = draftFreehandWallRef.current;
-      if (screenDist > 12 && raw.length >= 3 && onChangeObstacles) {
-        const simplified = simplifyFreehandPath(raw, false, 250, 600).map((p) => ({
-          x: p.x,
-          y: p.y,
-        }));
-        if (simplified.length >= 2) {
-          const newWall: SiteObstacle = {
-            id: `obs-wall-${Date.now()}`,
-            kind: 'wall',
-            label: `Tường tự do ${obstacles.filter((o) => o.kind === 'wall').length + 1}`,
-            points: simplified,
-            thicknessMm: 280,
-            heightMm: 2200,
-          };
-          onChangeObstacles([...obstacles, newWall]);
-          setSelectedObstacleId(newWall.id);
-        }
-      } else {
-        // Short click adds a crisp polyline corner to draftWallPoints
-        setDraftWallPoints((prev) => [
-          ...prev,
-          { x: Math.round(drag.startWorld.x), y: Math.round(drag.startWorld.y) },
-        ]);
-      }
-      draftFreehandWallRef.current = [];
-      setDraftFreehandWall([]);
     } else if (drag.type === 'building' && draftBuildingRect && onChangeObstacles) {
       const { start, end } = draftBuildingRect;
       const dx = Math.abs(end.x - start.x);
@@ -1829,6 +2853,18 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
       setDraftCircleObs(null);
     }
 
+    if (
+      drag.type === 'waypoint' ||
+      drag.type === 'obstacle' ||
+      drag.type === 'obstacle-move-vertex' ||
+      drag.type === 'obstacle-rotate-wall' ||
+      drag.type === 'obstacle-resize-building' ||
+      drag.type === 'obstacle-rotate-building' ||
+      drag.type === 'obstacle-resize-circle'
+    ) {
+      onEndDragHistory?.();
+    }
+
     if (drag.type !== 'none') {
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
@@ -1839,563 +2875,444 @@ export const KisekiCanvas: React.FC<KisekiCanvasProps> = ({
     }
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
-    const rect = e.currentTarget.getBoundingClientRect();
-    const sx = e.clientX - rect.left;
-    const sy = e.clientY - rect.top;
-    const before = screenToWorld(sx, sy);
+  const wheelStateRef = useRef({ view, canvasSize });
+  wheelStateRef.current = { view, canvasSize };
 
-    const zoomFactor = e.deltaY < 0 ? 1.14 : 1 / 1.14;
-    const nextPxPerMm = Math.max(0.002, Math.min(0.25, view.pxPerMm * zoomFactor));
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onNativeWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const { view: curView, canvasSize: curSize } = wheelStateRef.current;
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const beforeX = (sx - curSize.width / 2) / curView.pxPerMm + curView.centerX;
+      const beforeY = (sy - curSize.height / 2) / curView.pxPerMm + curView.centerY;
 
-    const nextCenterX = before.x - (sx - canvasSize.width / 2) / nextPxPerMm;
-    const nextCenterY = before.y - (sy - canvasSize.height / 2) / nextPxPerMm;
+      const zoomFactor = e.deltaY < 0 ? 1.14 : 1 / 1.14;
+      const nextPxPerMm = Math.max(0.0005, Math.min(0.5, curView.pxPerMm * zoomFactor));
 
-    setView({
-      centerX: nextCenterX,
-      centerY: nextCenterY,
-      pxPerMm: nextPxPerMm,
-    });
-  };
+      const nextCenterX = beforeX - (sx - curSize.width / 2) / nextPxPerMm;
+      const nextCenterY = beforeY - (sy - curSize.height / 2) / nextPxPerMm;
+
+      setView({
+        centerX: nextCenterX,
+        centerY: nextCenterY,
+        pxPerMm: nextPxPerMm,
+      });
+    };
+    canvas.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => {
+      canvas.removeEventListener('wheel', onNativeWheel);
+    };
+  }, []);
 
   const selectedWp = waypoints.find((w) => w.id === selectedWaypointId) || null;
   const selectedObs = obstacles.find((o) => o.id === selectedObstacleId) || null;
 
+  const handleClearRouteAll = () => {
+    setSelectedWaypointId(null);
+    freehandStrokeRef.current = [];
+    setFreehandStroke([]);
+    setAiRouteResult(null);
+    setAiRouteError(null);
+    if (onClearRoute) {
+      onClearRoute();
+    } else {
+      onChangeWaypoints([]);
+    }
+  };
+
+  const handleApplyTwoPointScale = () => {
+    const measuredMm =
+      calibPoints.length === 2
+        ? Math.hypot(calibPoints[1].x - calibPoints[0].x, calibPoints[1].y - calibPoints[0].y)
+        : 0;
+    const rawVal = Number(calibInputVal);
+    const realMm = calibUnit === 'm' ? rawVal * 1000 : rawVal;
+    if (realMm > 0 && measuredMm > 0) {
+      const scaleFactor = realMm / measuredMm;
+      onApplyTwoPointCalibration({
+        pointA: calibPoints[0],
+        pointB: calibPoints[1],
+        realMm,
+        alignAngle: false,
+      });
+      const segPx = realMm * view.pxPerMm;
+      if (segPx < 20 || segPx > canvasSize.width * 0.85) {
+        const targetPxPerMm = Math.max(
+          0.0005,
+          Math.min(0.5, (canvasSize.width * 0.35) / Math.max(500, realMm))
+        );
+        setView({
+          centerX: calibPoints[0].x,
+          centerY: calibPoints[0].y,
+          pxPerMm: targetPxPerMm,
+        });
+      }
+      setCalibNotice(
+        `${(measuredMm / 1000).toFixed(2)}m → ${(realMm / 1000).toFixed(2)}m (×${scaleFactor.toFixed(2)})`
+      );
+      setTimeout(() => setCalibNotice(null), 5000);
+      setCalibPoints([]);
+      onChangeToolMode('select');
+    }
+  };
+
+  const handleApplyAngleAlign = (targetDeg: number) => {
+    if (calibPoints.length !== 2) return;
+    const worldDist = Math.hypot(
+      calibPoints[1].x - calibPoints[0].x,
+      calibPoints[1].y - calibPoints[0].y
+    );
+    if (worldDist > 0) {
+      onApplyTwoPointCalibration({
+        pointA: calibPoints[0],
+        pointB: calibPoints[1],
+        realMm: worldDist,
+        targetAngleDeg: targetDeg,
+        alignAngle: true,
+      });
+      setCalibPoints([]);
+    }
+  };
+
   return (
-    <div ref={containerRef} className="relative flex-1 h-full overflow-hidden bg-slate-50 select-none flex flex-col">
-      <div className="relative flex-1 min-h-0">
+    <div className="relative flex-1 h-full overflow-hidden bg-white dark:bg-[#111113] select-none flex flex-col">
+      <div ref={containerRef} className="relative flex-1 min-h-0">
         <canvas
           ref={canvasRef}
           data-testid="kiseki-canvas"
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
+          onContextMenu={(e) => e.preventDefault()}
           onDoubleClick={() => {
             if (toolMode === 'draw') onChangeToolMode('select');
             if (toolMode === 'wall') commitDraftWall();
           }}
-          onWheel={handleWheel}
           className={`block w-full h-full touch-none ${
             spacePressed || toolMode === 'pan'
               ? 'cursor-grab active:cursor-grabbing'
-              : toolMode === 'select'
+              : toolMode === 'select' || toolMode === 'ai_route'
               ? 'cursor-default'
               : 'cursor-crosshair'
           }`}
         />
 
-        {/* Top-Left Floating CAD & Obstacle Toolbar */}
-        <div className="absolute top-3 left-3 max-w-[calc(100%-24px)] flex flex-wrap items-center gap-1 bg-white/95 border border-slate-200 rounded-md p-1 shadow-xs">
-          <button
-            type="button"
-            onClick={() => onChangeToolMode('select')}
-            className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-              toolMode === 'select' ? 'bg-sky-600 text-white' : 'text-slate-700 hover:bg-slate-100'
-            }`}
+        {/* Figma-Style Floating Left-Edge Vertical CAD Toolbar */}
+        <FloatingToolbar
+          toolMode={toolMode}
+          onSelectTool={onChangeToolMode}
+          onToggleAiRoute={() => {
+            setAiRouteError(null);
+            setAiRouteMode(waypoints.length >= 2 ? 'optimize-freehand' : 'auto');
+            onChangeToolMode(toolMode === 'ai_route' ? 'select' : 'ai_route');
+          }}
+          isGeneratingAiRoute={isGeneratingAiRoute}
+          canUndo={canUndo}
+          canRedo={canRedo}
+          onUndo={onUndo}
+          onRedo={onRedo}
+          hasRoute={waypoints.length > 0}
+          onClearRoute={handleClearRouteAll}
+        />
+
+        {/* Compact Bottom-Right Floating Zoom Controls */}
+        <FloatingZoomControls
+          onZoomIn={() => setView((v) => ({ ...v, pxPerMm: Math.min(0.5, v.pxPerMm * 1.25) }))}
+          onZoomOut={() => setView((v) => ({ ...v, pxPerMm: Math.max(0.0005, v.pxPerMm / 1.25) }))}
+          onFitView={fitToView}
+        />
+
+        {/* Floating Top-Center Contextual Sub-Bar (shown only when drawing/editing/selecting) */}
+        <ContextualSubBar
+          toolMode={toolMode}
+          onChangeToolMode={onChangeToolMode}
+          waypoints={waypoints}
+          onChangeWaypoints={onChangeWaypoints}
+          drawReverseMode={drawReverseMode}
+          onChangeDrawReverseMode={setDrawReverseMode}
+          autoSwitchGear={autoSwitchGear}
+          onChangeAutoSwitchGear={setAutoSwitchGear}
+          onClearRouteAll={handleClearRouteAll}
+          activeSiteSourceLabel={activeSiteSourceLabel}
+          aiRouteMode={aiRouteMode}
+          onChangeAiRouteMode={setAiRouteMode}
+          aiRouteInstruction={aiRouteInstruction}
+          onChangeAiRouteInstruction={setAiRouteInstruction}
+          isGeneratingAiRoute={isGeneratingAiRoute}
+          onGenerateAiRoute={(overrideMode) => void handleGenerateAiRoute(overrideMode)}
+          aiRouteError={aiRouteError}
+          onClearAiRouteError={() => setAiRouteError(null)}
+          aiRouteResult={aiRouteResult}
+          onClearAiRouteResult={() => setAiRouteResult(null)}
+          onTogglePlay={() => setIsPlaying((p) => !p)}
+          hasUnflippedSharpCusp={hasUnflippedSharpCusp}
+          onFixSharpCuspToReverse={() => {
+            const fixed = assignAutoReverseCusps(waypoints);
+            onChangeWaypoints(fixed.waypoints);
+          }}
+          activeBarrierStyle={activeBarrierStyle}
+          onChangeActiveBarrierStyle={setActiveBarrierStyle}
+          draftWallPoints={draftWallPoints}
+          onAddDraftWallSegment={(lenM, angleDeg) => {
+            const lenMm = lenM * 1000;
+            const angRad = (angleDeg * Math.PI) / 180;
+            const last = draftWallPoints[draftWallPoints.length - 1];
+            if (last && lenMm > 50) {
+              setDraftWallPoints((prev) => [
+                ...prev,
+                {
+                  x: Math.round(last.x + Math.cos(angRad) * lenMm),
+                  y: Math.round(last.y + Math.sin(angRad) * lenMm),
+                },
+              ]);
+            }
+          }}
+          onCommitDraftWall={() => commitDraftWall()}
+          onResetDraftWall={() => setDraftWallPoints([])}
+          quickSegLenM={quickSegLenM}
+          onChangeQuickSegLenM={setQuickSegLenM}
+          quickSegAngleDeg={quickSegAngleDeg}
+          onChangeQuickSegAngleDeg={setQuickSegAngleDeg}
+          calibPoints={calibPoints}
+          onClearCalibPoints={() => setCalibPoints([])}
+          calibInputVal={calibInputVal}
+          onChangeCalibInputVal={setCalibInputVal}
+          calibUnit={calibUnit}
+          onChangeCalibUnit={(unit) => {
+            if (unit === calibUnit) return;
+            const num = Number(calibInputVal);
+            if (Number.isFinite(num) && num > 0) {
+              setCalibInputVal(
+                unit === 'm' ? String(Number((num / 1000).toFixed(3))) : String(Math.round(num * 1000))
+              );
+            }
+            setCalibUnit(unit);
+          }}
+          onApplyCalibration={handleApplyTwoPointScale}
+          calibNotice={calibNotice}
+          onFitToView={fitToView}
+          hasScalableDrawing={hasScalableDrawing}
+          activeDrawingAngleDeg={activeDrawingAngleDeg}
+          onRotateActiveDrawingDeg={onRotateActiveDrawingDeg}
+          calibAngleDeg={calibAngleDeg}
+          onChangeCalibAngleDeg={setCalibAngleDeg}
+          onApplyAngleAlign={handleApplyAngleAlign}
+          selectedWp={selectedWp}
+          onSelectWaypointId={setSelectedWaypointId}
+          selectedObs={selectedObs}
+          obstacles={obstacles}
+          onChangeObstacles={onChangeObstacles}
+          onSelectObstacleId={setSelectedObstacleId}
+        />
+
+        {/* Right-Click Quick CAD Context Menu */}
+        {contextMenu && (
+          <div
+            role="menu"
+            style={{ left: contextMenu.screenX, top: contextMenu.screenY }}
+            className="absolute z-40 w-52 bg-white dark:bg-[#1F1F23] border border-[#E4E4E7] dark:border-[#2E2E33] rounded-md shadow-xl py-1 text-xs text-zinc-800 dark:text-zinc-200"
           >
-            <MousePointer className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Chọn</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onChangeToolMode('draw')}
-            className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-              toolMode === 'draw' ? 'bg-sky-600 text-white' : 'text-slate-700 hover:bg-slate-100'
-            }`}
-          >
-            <PenTool className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Vẽ điểm</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onChangeToolMode('freehand')}
-            className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-              toolMode === 'freehand' ? 'bg-sky-600 text-white' : 'text-slate-700 hover:bg-slate-100'
-            }`}
-          >
-            <Spline className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Vẽ tự do</span>
-          </button>
-
-          <div className="w-px h-5 bg-slate-200 mx-0.5" aria-hidden="true" />
-
-          <button
-            type="button"
-            onClick={() => onChangeToolMode('wall')}
-            title="Vẽ tường bao / hàng rào"
-            className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-              toolMode === 'wall' ? 'bg-slate-800 text-white' : 'text-slate-700 hover:bg-slate-100'
-            }`}
-          >
-            <BrickWall className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Tường</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onChangeToolMode('building')}
-            title="Kéo hoặc click đặt nhà / vật cản khối"
-            className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-              toolMode === 'building' ? 'bg-slate-800 text-white' : 'text-slate-700 hover:bg-slate-100'
-            }`}
-          >
-            <Building2 className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Vật cản</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onChangeToolMode('tree')}
-            title="Click để đặt cây xanh"
-            className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-              toolMode === 'tree' ? 'bg-emerald-700 text-white' : 'text-slate-700 hover:bg-slate-100'
-            }`}
-          >
-            <Trees className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Cây</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onChangeToolMode('pole')}
-            title="Click để đặt cột / trụ"
-            className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-              toolMode === 'pole' ? 'bg-amber-600 text-white' : 'text-slate-700 hover:bg-slate-100'
-            }`}
-          >
-            <CircleDot className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Cột</span>
-          </button>
-
-          <div className="w-px h-5 bg-slate-200 mx-0.5" aria-hidden="true" />
-
-          <button
-            type="button"
-            onClick={() => onChangeToolMode('pan')}
-            className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-              toolMode === 'pan' ? 'bg-sky-600 text-white' : 'text-slate-700 hover:bg-slate-100'
-            }`}
-          >
-            <Hand className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Kéo</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onChangeToolMode('calibrate')}
-            className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-              toolMode === 'calibrate' ? 'bg-amber-600 text-white' : 'text-slate-700 hover:bg-slate-100'
-            }`}
-          >
-            <Ruler className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Đo tỷ lệ</span>
-          </button>
-
-          <div className="w-px h-5 bg-slate-200 mx-0.5" aria-hidden="true" />
-
-          <button
-            type="button"
-            aria-label="Phóng to"
-            onClick={() => setView((v) => ({ ...v, pxPerMm: Math.min(0.25, v.pxPerMm * 1.25) }))}
-            className="p-1.5 text-slate-700 hover:bg-slate-100 rounded cursor-pointer"
-          >
-            <ZoomIn className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label="Thu nhỏ"
-            onClick={() => setView((v) => ({ ...v, pxPerMm: Math.max(0.002, v.pxPerMm / 1.25) }))}
-            className="p-1.5 text-slate-700 hover:bg-slate-100 rounded cursor-pointer"
-          >
-            <ZoomOut className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label="Vừa khung hình"
-            onClick={fitToView}
-            className="p-1.5 text-slate-700 hover:bg-slate-100 rounded cursor-pointer"
-          >
-            <Maximize2 className="w-3.5 h-3.5" />
-          </button>
-        </div>
-
-        {/* Contextual Bar for Draw / Freehand */}
-        {(toolMode === 'draw' || toolMode === 'freehand') && (
-          <div className="absolute top-15 left-3 bg-white/95 border border-sky-200 rounded-md px-3 py-2 shadow-xs flex flex-wrap items-center gap-3 text-xs">
-            <span className="text-slate-700 font-medium">
-              {toolMode === 'freehand'
-                ? 'Kéo giữ chuột để vẽ đường đi tự do (thả chuột để làm mượt)'
-                : `Click bản vẽ để thêm điểm (${waypoints.length} điểm)`}
-            </span>
-            <button
-              type="button"
-              onClick={() => setDrawReverseMode((r) => !r)}
-              className={`px-2 py-1 rounded border text-xs font-medium cursor-pointer ${
-                drawReverseMode
-                  ? 'bg-orange-50 border-orange-400 text-orange-800'
-                  : 'bg-emerald-50 border-emerald-400 text-emerald-800'
-              }`}
-            >
-              {drawReverseMode ? '後退 / Đang vẽ LÙI' : '前進 / Đang vẽ TIẾN'}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                onChangeWaypoints([]);
-                setSelectedWaypointId(null);
-              }}
-              className="text-red-600 hover:text-red-700 font-medium cursor-pointer"
-            >
-              Xóa lộ trình
-            </button>
-            <button
-              type="button"
-              onClick={() => onChangeToolMode('select')}
-              className="px-2.5 py-1 bg-slate-900 text-white rounded font-medium cursor-pointer"
-            >
-              Xong / 完了
-            </button>
-          </div>
-        )}
-
-        {/* Contextual Bar for Wall / Building / Tree / Pole */}
-        {(toolMode === 'wall' || toolMode === 'building' || toolMode === 'tree' || toolMode === 'pole') && (
-          <div className="absolute top-15 left-3 bg-white/95 border border-slate-300 rounded-md px-3 py-2 shadow-xs flex flex-wrap items-center gap-3 text-xs">
-            <span className="text-slate-700 font-medium">
-              {toolMode === 'wall' && `Click từng điểm hoặc kéo giữ chuột để vẽ tường tự do (${draftWallPoints.length} đỉnh)`}
-              {toolMode === 'building' && 'Kéo chuột để vẽ khối công trình (Rộng × Dài) hoặc click nhanh'}
-              {toolMode === 'tree' && 'Click hoặc kéo từ tâm để chỉnh độ to tán cây'}
-              {toolMode === 'pole' && 'Click hoặc kéo từ tâm để đặt kích thước cột'}
-            </span>
-            {toolMode === 'wall' && draftWallPoints.length >= 2 && (
-              <button
-                type="button"
-                onClick={commitDraftWall}
-                className="inline-flex items-center gap-1 px-2.5 py-1 bg-sky-600 hover:bg-sky-700 text-white rounded font-medium cursor-pointer"
-              >
-                <Check className="w-3.5 h-3.5" />
-                <span>Hoàn tất tường</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                setDraftWallPoints([]);
-                onChangeToolMode('select');
-              }}
-              className="px-2.5 py-1 bg-slate-900 text-white rounded font-medium cursor-pointer"
-            >
-              Thoát / 完了
-            </button>
-          </div>
-        )}
-
-        {/* Calibration Mode Contextual Bar (2-Point Length + Angle) */}
-        {toolMode === 'calibrate' && (
-          <div className="absolute top-15 left-3 bg-white/95 border border-amber-300 rounded-md px-3 py-2 shadow-xs flex flex-wrap items-center gap-2.5 text-xs">
-            {calibPoints.length < 2 ? (
-              <span className="text-amber-900 font-medium">
-                Click 2 điểm trên PDF / Ảnh / CAD để đo tỷ lệ & góc ({calibPoints.length}/2 điểm)
-              </span>
+            {contextMenu.obstacleId ? (
+              (() => {
+                const targetObs = obstacles.find((o) => o.id === contextMenu.obstacleId);
+                if (!targetObs) return null;
+                return (
+                  <>
+                    <div className="px-3 py-1 text-[10px] font-semibold text-zinc-500 dark:text-zinc-400 border-b border-zinc-200 dark:border-zinc-800 truncate">
+                      {targetObs.label}
+                    </div>
+                    {targetObs.kind === 'wall' && targetObs.points && onChangeObstacles && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const rotated = rotatePolylineAroundCentroid(targetObs.points!, Math.PI / 4);
+                            onChangeObstacles(
+                              obstacles.map((o) => (o.id === targetObs.id ? { ...o, points: rotated } : o))
+                            );
+                            setContextMenu(null);
+                          }}
+                          className="w-full text-left px-3 py-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-between cursor-pointer"
+                        >
+                          <span>{t.subbar.rotate45}</span>
+                          <span className="font-mono text-[10px] text-zinc-400">45°</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const rotated = rotatePolylineAroundCentroid(targetObs.points!, Math.PI / 2);
+                            onChangeObstacles(
+                              obstacles.map((o) => (o.id === targetObs.id ? { ...o, points: rotated } : o))
+                            );
+                            setContextMenu(null);
+                          }}
+                          className="w-full text-left px-3 py-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-between cursor-pointer"
+                        >
+                          <span>{t.subbar.rotate90}</span>
+                          <span className="font-mono text-[10px] text-zinc-400">90°</span>
+                        </button>
+                      </>
+                    )}
+                    {targetObs.kind === 'building' && onChangeObstacles && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onChangeObstacles(
+                            obstacles.map((o) =>
+                              o.id === targetObs.id
+                                ? { ...o, angleRad: (o.angleRad ?? 0) + Math.PI / 2 }
+                                : o
+                            )
+                          );
+                          setContextMenu(null);
+                        }}
+                        className="w-full text-left px-3 py-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                      >
+                        {t.subbar.rotate90}
+                      </button>
+                    )}
+                    {onChangeObstacles && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const clone = duplicateObstacleWithOffset(targetObs, 1500);
+                            onChangeObstacles([...obstacles, clone]);
+                            setSelectedObstacleId(clone.id);
+                            setContextMenu(null);
+                          }}
+                          className="w-full text-left px-3 py-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                        >
+                          {t.subbar.duplicate15m}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onChangeObstacles(obstacles.filter((o) => o.id !== targetObs.id));
+                            setSelectedObstacleId(null);
+                            setContextMenu(null);
+                          }}
+                          className="w-full text-left px-3 py-1.5 text-red-600 dark:text-red-400 hover:bg-red-500/10 cursor-pointer border-t border-zinc-200 dark:border-zinc-800"
+                        >
+                          {t.subbar.deleteItem}
+                        </button>
+                      </>
+                    )}
+                  </>
+                );
+              })()
             ) : (
               <>
-                <label htmlFor="calib-mm-input" className="text-slate-700 font-medium">
-                  Độ dài chuẩn:
-                </label>
-                <input
-                  id="calib-mm-input"
-                  type="number"
-                  value={calibInputMm}
-                  onChange={(e) => setCalibInputMm(e.target.value)}
-                  className="w-24 px-2 py-1 border border-slate-300 rounded font-mono tabular-nums text-right"
-                />
-                <span className="font-mono text-slate-500">mm</span>
-
-                <label className="inline-flex items-center gap-1 text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={calibAlignAngle}
-                    onChange={(e) => setCalibAlignAngle(e.target.checked)}
-                    className="accent-amber-600 cursor-pointer"
-                  />
-                  <span>Xoay góc:</span>
-                </label>
-
-                <input
-                  type="number"
-                  step="1"
-                  disabled={!calibAlignAngle}
-                  value={calibAngleDeg}
-                  onChange={(e) => setCalibAngleDeg(e.target.value)}
-                  className="w-16 px-1.5 py-1 border border-slate-300 rounded font-mono tabular-nums text-right disabled:opacity-40"
-                />
-                <span className="font-mono text-slate-500">°</span>
-
+                <div className="px-3 py-1 text-[10px] font-semibold text-zinc-500 dark:text-zinc-400 border-b border-zinc-200 dark:border-zinc-800">
+                  {t.subbar.quickMenuTitle}
+                </div>
                 <button
                   type="button"
                   onClick={() => {
-                    setCalibAlignAngle(true);
-                    setCalibAngleDeg('0');
+                    setActiveBarrierStyle('curb');
+                    onChangeToolMode('wall');
+                    setDraftWallPoints([
+                      { x: Math.round(contextMenu.world.x), y: Math.round(contextMenu.world.y) },
+                    ]);
+                    setContextMenu(null);
                   }}
-                  className="px-1.5 py-0.5 border border-slate-200 rounded bg-slate-50 hover:bg-slate-100 text-[11px] font-mono cursor-pointer"
+                  className="w-full text-left px-3 py-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
                 >
-                  0°
+                  {t.subbar.quickDrawCurb}
                 </button>
                 <button
                   type="button"
                   onClick={() => {
-                    setCalibAlignAngle(true);
-                    setCalibAngleDeg('90');
+                    setActiveBarrierStyle('guardrail');
+                    onChangeToolMode('wall');
+                    setDraftWallPoints([
+                      { x: Math.round(contextMenu.world.x), y: Math.round(contextMenu.world.y) },
+                    ]);
+                    setContextMenu(null);
                   }}
-                  className="px-1.5 py-0.5 border border-slate-200 rounded bg-slate-50 hover:bg-slate-100 text-[11px] font-mono cursor-pointer"
+                  className="w-full text-left px-3 py-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
                 >
-                  90°
+                  {t.subbar.quickDrawGuardrail}
                 </button>
-
                 <button
                   type="button"
                   onClick={() => {
-                    const realMm = Number(calibInputMm);
-                    const worldDist = Math.hypot(
-                      calibPoints[1].x - calibPoints[0].x,
-                      calibPoints[1].y - calibPoints[0].y
-                    );
-                    if (realMm > 0 && worldDist > 0) {
-                      onApplyTwoPointCalibration({
-                        pointA: calibPoints[0],
-                        pointB: calibPoints[1],
-                        realMm,
-                        targetAngleDeg: Number(calibAngleDeg) || 0,
-                        alignAngle: calibAlignAngle,
-                      });
-                      setCalibPoints([]);
-                      onChangeToolMode('select');
+                    setActiveBarrierStyle('wall');
+                    onChangeToolMode('wall');
+                    setDraftWallPoints([
+                      { x: Math.round(contextMenu.world.x), y: Math.round(contextMenu.world.y) },
+                    ]);
+                    setContextMenu(null);
+                  }}
+                  className="w-full text-left px-3 py-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                >
+                  {t.subbar.quickDrawWall}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (onChangeObstacles) {
+                      const bldg: SiteObstacle = {
+                        id: `obs-bldg-${Date.now()}`,
+                        kind: 'building',
+                        label: `${t.toolbar.obstacle} ${obstacles.filter((o) => o.kind === 'building').length + 1}`,
+                        center: {
+                          x: Math.round(contextMenu.world.x),
+                          y: Math.round(contextMenu.world.y),
+                        },
+                        widthMm: 3500,
+                        depthMm: 2500,
+                        angleRad: 0,
+                        heightMm: 3500,
+                      };
+                      onChangeObstacles([...obstacles, bldg]);
+                      setSelectedObstacleId(bldg.id);
                     }
+                    setContextMenu(null);
                   }}
-                  className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded font-medium cursor-pointer"
+                  className="w-full text-left px-3 py-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer border-t border-zinc-200 dark:border-zinc-800"
                 >
-                  Áp dụng / 適用
+                  {t.subbar.quickPlaceBuilding}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChangeToolMode('draw');
+                    setContextMenu(null);
+                  }}
+                  className="w-full text-left px-3 py-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                >
+                  {t.subbar.quickDrawRoute}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChangeToolMode('freehand');
+                    setContextMenu(null);
+                  }}
+                  className="w-full text-left px-3 py-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                >
+                  {t.subbar.quickDrawFreehand}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChangeToolMode('ai_route');
+                    setContextMenu(null);
+                  }}
+                  className="w-full text-left px-3 py-1.5 text-[#2563EB] font-medium hover:bg-[#2563EB]/10 cursor-pointer border-t border-zinc-200 dark:border-zinc-800"
+                >
+                  {t.subbar.quickAiRoute}
                 </button>
               </>
             )}
-            <button
-              type="button"
-              onClick={() => {
-                setCalibPoints([]);
-                onChangeToolMode('select');
-              }}
-              className="text-slate-500 hover:text-slate-800 cursor-pointer"
-            >
-              Hủy
-            </button>
-          </div>
-        )}
-
-        {/* Selected Waypoint Quick Inspector */}
-        {selectedWp && toolMode === 'select' && (
-          <div className="absolute top-3 right-3 bg-white/95 border border-slate-200 rounded-md px-3 py-2 shadow-xs flex items-center gap-2.5 text-xs">
-            <span className="font-mono font-semibold text-slate-800">
-              P{waypoints.findIndex((w) => w.id === selectedWp.id) + 1}
-            </span>
-            <button
-              type="button"
-              onClick={() =>
-                onChangeWaypoints(
-                  waypoints.map((w) =>
-                    w.id === selectedWp.id ? { ...w, reverse: !w.reverse } : w
-                  )
-                )
-              }
-              className={`inline-flex items-center gap-1 px-2 py-1 rounded border font-medium cursor-pointer ${
-                selectedWp.reverse
-                  ? 'bg-orange-50 border-orange-300 text-orange-800'
-                  : 'bg-emerald-50 border-emerald-300 text-emerald-800'
-              }`}
-            >
-              <ArrowLeftRight className="w-3 h-3" aria-hidden="true" />
-              <span>{selectedWp.reverse ? '後退 / Lùi' : '前進 / Tiến'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const idx = waypoints.findIndex((w) => w.id === selectedWp.id);
-                const nextWp: Waypoint = {
-                  id: `wp-${Date.now()}`,
-                  x: selectedWp.x + 2500,
-                  y: selectedWp.y + 1500,
-                  reverse: selectedWp.reverse,
-                };
-                const copy = [...waypoints];
-                copy.splice(idx + 1, 0, nextWp);
-                onChangeWaypoints(copy);
-                setSelectedWaypointId(nextWp.id);
-              }}
-              aria-label="Chèn điểm sau điểm này"
-              className="p-1 text-slate-600 hover:text-sky-700 cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              disabled={waypoints.length <= 2}
-              onClick={() => {
-                onChangeWaypoints(waypoints.filter((w) => w.id !== selectedWp.id));
-                setSelectedWaypointId(null);
-              }}
-              aria-label="Xóa điểm điều khiển"
-              className="p-1 text-red-600 hover:text-red-700 disabled:opacity-40 cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
-
-        {/* Selected Obstacle Quick Inspector (Height, Width, Length/Diameter, Delete) */}
-        {selectedObs && !selectedWp && toolMode === 'select' && onChangeObstacles && (
-          <div className="absolute top-3 right-3 bg-white/95 border border-slate-200 rounded-md px-3 py-2 shadow-xs flex flex-wrap items-center gap-2.5 text-xs">
-            <span className="font-semibold text-slate-800">{selectedObs.label}</span>
-            <label className="inline-flex items-center gap-1 text-slate-600">
-              <span>Cao(m):</span>
-              <input
-                type="number"
-                step="0.2"
-                min="0.3"
-                max="40"
-                value={Number((selectedObs.heightMm / 1000).toFixed(1))}
-                onChange={(e) => {
-                  const m = Number(e.target.value);
-                  if (m > 0) {
-                    onChangeObstacles(
-                      obstacles.map((o) =>
-                        o.id === selectedObs.id ? { ...o, heightMm: Math.round(m * 1000) } : o
-                      )
-                    );
-                  }
-                }}
-                className="w-14 px-1.5 py-0.5 border border-slate-300 rounded font-mono tabular-nums text-right"
-              />
-            </label>
-            {selectedObs.kind === 'building' && (
-              <>
-                <label className="inline-flex items-center gap-1 text-slate-600">
-                  <span>R(m):</span>
-                  <input
-                    type="number"
-                    step="0.2"
-                    min="0.5"
-                    value={Number(((selectedObs.widthMm ?? 3000) / 1000).toFixed(1))}
-                    onChange={(e) => {
-                      const m = Number(e.target.value);
-                      if (m > 0) {
-                        onChangeObstacles(
-                          obstacles.map((o) =>
-                            o.id === selectedObs.id ? { ...o, widthMm: Math.round(m * 1000) } : o
-                          )
-                        );
-                      }
-                    }}
-                    className="w-14 px-1.5 py-0.5 border border-slate-300 rounded font-mono tabular-nums text-right"
-                  />
-                </label>
-                <label className="inline-flex items-center gap-1 text-slate-600">
-                  <span>D(m):</span>
-                  <input
-                    type="number"
-                    step="0.2"
-                    min="0.5"
-                    value={Number(((selectedObs.depthMm ?? 2500) / 1000).toFixed(1))}
-                    onChange={(e) => {
-                      const m = Number(e.target.value);
-                      if (m > 0) {
-                        onChangeObstacles(
-                          obstacles.map((o) =>
-                            o.id === selectedObs.id ? { ...o, depthMm: Math.round(m * 1000) } : o
-                          )
-                        );
-                      }
-                    }}
-                    className="w-14 px-1.5 py-0.5 border border-slate-300 rounded font-mono tabular-nums text-right"
-                  />
-                </label>
-              </>
-            )}
-            {(selectedObs.kind === 'tree' || selectedObs.kind === 'pole') && (
-              <label className="inline-flex items-center gap-1 text-slate-600">
-                <span>Ø(m):</span>
-                <input
-                  type="number"
-                  step="0.2"
-                  min="0.2"
-                  value={Number((((selectedObs.radiusMm ?? 1000) * 2) / 1000).toFixed(2))}
-                  onChange={(e) => {
-                    const diam = Number(e.target.value);
-                    if (diam > 0) {
-                      onChangeObstacles(
-                        obstacles.map((o) =>
-                          o.id === selectedObs.id
-                            ? { ...o, radiusMm: Math.round((diam * 1000) / 2) }
-                            : o
-                        )
-                      );
-                    }
-                  }}
-                  className="w-14 px-1.5 py-0.5 border border-slate-300 rounded font-mono tabular-nums text-right"
-                />
-              </label>
-            )}
-            {selectedObs.kind === 'wall' && (
-              <label className="inline-flex items-center gap-1 text-slate-600">
-                <span>Dày(mm):</span>
-                <input
-                  type="number"
-                  step="50"
-                  min="80"
-                  value={selectedObs.thicknessMm ?? 280}
-                  onChange={(e) => {
-                    const mm = Number(e.target.value);
-                    if (mm >= 50) {
-                      onChangeObstacles(
-                        obstacles.map((o) =>
-                          o.id === selectedObs.id ? { ...o, thicknessMm: Math.round(mm) } : o
-                        )
-                      );
-                    }
-                  }}
-                  className="w-16 px-1.5 py-0.5 border border-slate-300 rounded font-mono tabular-nums text-right"
-                />
-              </label>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                onChangeObstacles(obstacles.filter((o) => o.id !== selectedObs.id));
-                setSelectedObstacleId(null);
-              }}
-              aria-label="Xóa vật cản"
-              className="p-1 text-red-600 hover:text-red-700 cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
           </div>
         )}
       </div>
-
-      {!hideBottomHud && (
-        <PlaybackHud
-          specs={specs}
-          simulation={simulation}
-          collisions={collisions}
-          isPlaying={isPlaying}
-          onTogglePlay={onTogglePlay}
-          currentFrameIndex={currentFrameIndex}
-          onChangeFrameIndex={onChangeFrameIndex}
-          playbackSpeed={playbackSpeed}
-          onChangePlaybackSpeed={onChangePlaybackSpeed}
-        />
-      )}
     </div>
   );
 };

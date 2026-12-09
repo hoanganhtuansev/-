@@ -133,12 +133,22 @@ export const LayersExportTab: React.FC<LayersExportTabProps> = ({
 
           <button
             type="button"
+            disabled={viewMode === 'gmap'}
             onClick={onExportPng}
-            className="w-full flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-slate-900 bg-white border border-slate-300 hover:bg-slate-50 rounded transition-colors cursor-pointer"
+            title={
+              viewMode === 'gmap'
+                ? 'Chuyển sang 2D CAD hoặc 3D Thực tế để xuất ảnh bản vẽ PNG (không xuất ảnh nền bản đồ Google Maps).'
+                : undefined
+            }
+            className="w-full flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-slate-900 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-45 disabled:cursor-not-allowed rounded transition-colors cursor-pointer"
           >
             <ImageIcon className="w-4 h-4 text-sky-600" aria-hidden="true" />
             <span>
-              {viewMode === '3d' ? 'Xuất ảnh phối cảnh 3D (.PNG)' : 'Xuất ảnh bản vẽ 2D (.PNG)'}
+              {viewMode === '3d'
+                ? 'Xuất ảnh phối cảnh 3D (.PNG)'
+                : viewMode === 'gmap'
+                  ? 'Xuất PNG (Chuyển về 2D / 3D CAD)'
+                  : 'Xuất ảnh bản vẽ 2D (.PNG)'}
             </span>
           </button>
 

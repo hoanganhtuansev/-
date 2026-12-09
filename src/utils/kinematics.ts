@@ -53,108 +53,32 @@ function catmullRomPoint(
   };
 }
 
-/**
- * Splits waypoints into contiguous direction runs (forward or reverse)
- * and resamples each run smoothly at uniform stepSizeMm (default 200mm).
- */
-export function buildSmoothPath(
-  waypoints: Waypoint[],
-  stepSizeMm = 200
-): Array<Point2D & { reverse: boolean }> {
-  if (waypoints.length < 2) {
-    return waypoints.map((w) => ({ x: w.x, y: w.y, reverse: w.reverse }));
-  }
-
-  // Group consecutive edges sharing the same reverse flag
-  interface Run {
-    points: Point2D[];
-    reverse: boolean;
-  }
-
-  const runs: Run[] = [];
-  for (let i = 1; i < waypoints.length; i++) {
-    const prev = waypoints[i - 1];
-    const curr = waypoints[i];
-    const rev = Boolean(curr.reverse);
-    const lastRun = runs[runs.length - 1];
-    if (lastRun && lastRun.reverse === rev) {
-      lastRun.points.push({ x: curr.x, y: curr.y });
-    } else {
-      runs.push({
-        points: [
-          { x: prev.x, y: prev.y },
-          { x: curr.x, y: curr.y },
-        ],
-        reverse: rev,
-      });
-    }
-  }
-
-  const result: Array<Point2D & { reverse: boolean }> = [];
-
-  for (const run of runs) {
-    const pts = run.points;
-    if (pts.length < 2) continue;
-
-    // Generate dense spline samples for this run
-    const dense: Point2D[] = [];
-    for (let i = 0; i < pts.length - 1; i++) {
-      const p0 = i === 0 ? { x: 2 * pts[0].x - pts[1].x, y: 2 * pts[0].y - pts[1].y } : pts[i - 1];
-      const p1 = pts[i];
-      const p2 = pts[i + 1];
-      const p3 =
-        i + 2 < pts.length
-          ? pts[i + 2]
-          : { x: 2 * pts[pts.length - 1].x - pts[pts.length - 2].x, y: 2 * pts[pts.length - 1].y - pts[pts.length - 2].y };
-
-      const segDist = distanceBetween(p1, p2);
-      const subSteps = Math.max(8, Math.ceil(segDist / 120));
-      for (let s = 0; s < subSteps; s++) {
-        dense.push(catmullRomPoint(p0, p1, p2, p3, s / subSteps));
-      }
-    }
-    dense.push(pts[pts.length - 1]);
-
-    // Resample dense polyline by uniform arc length stepSizeMm
-    const resampled: Point2D[] = [dense[0]];
-    let accumulated = 0;
-    let prevPt = dense[0];
-
-    for (let i = 1; i < dense.length; i++) {
-      let currPt = dense[i];
-      let d = distanceBetween(prevPt, currPt);
-      while (accumulated + d >= stepSizeMm) {
-        const remain = stepSizeMm - accumulated;
-        const ratio = remain / d;
-        const interp = {
-          x: prevPt.x + (currPt.x - prevPt.x) * ratio,
-          y: prevPt.y + (currPt.y - prevPt.y) * ratio,
-        };
-        resampled.push(interp);
-        prevPt = interp;
-        d = distanceBetween(prevPt, currPt);
-        accumulated = 0;
-      }
-      accumulated += d;
-      prevPt = currPt;
-    }
-
-    const lastDense = dense[dense.length - 1];
-    if (distanceBetween(resampled[resampled.length - 1], lastDense) > 20) {
-      resampled.push(lastDense);
-    }
-
-    for (let k = 0; k < resampled.length; k++) {
-      // Avoid duplicating the exact cusp point between runs
-      if (k === 0 && result.length > 0 && distanceBetween(result[result.length - 1], resampled[0]) < 10) {
-        continue;
-      }
-      result.push({ x: resampled[k].x, y: resampled[k].y, reverse: run.reverse });
-    }
-  }
-
-  return result;
+function normalizeVec(dx: number, dy: number): Point2D {
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-6) return { x: 1, y: 0 };
+  return { x: dx / len, y: dy / len };
 }
+
+function cubicHermitePoint(
+  p0: Point2D,
+  t0: Point2D,
+  p1: Point2D,
+  t1: Point2D,
+  t: number
+): Point2D {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  const h00 = 2 * t3 - 3 * t2 + 1;
+  const h10 = t3 - 2 * t2 + t;
+  const h01 = -2 * t3 + 3 * t2;
+  const h11 = t3 - t2;
+  return {
+    x: h00 * p0.x + h10 * t0.x + h01 * p1.x + h11 * t1.x,
+    y: h00 * p0.y + h10 * t0.y + h01 * p1.y + h11 * t1.y,
+  };
+}
+
+
 
 function makeRectCorners(
   origin: Point2D,
@@ -189,9 +113,88 @@ function localOffset(origin: Point2D, angle: number, lx: number, ly: number): Po
   };
 }
 
+function buildRunSmoothCurve(
+  pts: Point2D[],
+  stepSizeMm: number,
+  initialTangentDir: Point2D | null = null
+): Point2D[] {
+  if (pts.length < 2) return pts.map((p) => ({ ...p }));
+  const dense: Point2D[] = [];
+
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const segDist = distanceBetween(p1, p2);
+    if (segDist < 1) continue;
+    const subSteps = Math.max(8, Math.ceil(segDist / 120));
+
+    if (i === 0 && initialTangentDir !== null) {
+      const chordDir = normalizeVec(p2.x - p1.x, p2.y - p1.y);
+      const endTangentDir =
+        pts.length >= 3
+          ? normalizeVec(pts[2].x - pts[0].x, pts[2].y - pts[0].y)
+          : chordDir;
+      const t0 = { x: initialTangentDir.x * segDist * 0.72, y: initialTangentDir.y * segDist * 0.72 };
+      const t1 = { x: endTangentDir.x * segDist * 0.62, y: endTangentDir.y * segDist * 0.62 };
+      for (let s = 0; s < subSteps; s++) {
+        dense.push(cubicHermitePoint(p1, t0, p2, t1, s / subSteps));
+      }
+      continue;
+    }
+
+    const p0 =
+      i === 0
+        ? { x: 2 * pts[0].x - pts[1].x, y: 2 * pts[0].y - pts[1].y }
+        : pts[i - 1];
+    const p3 =
+      i + 2 < pts.length
+        ? pts[i + 2]
+        : {
+            x: 2 * pts[pts.length - 1].x - pts[pts.length - 2].x,
+            y: 2 * pts[pts.length - 1].y - pts[pts.length - 2].y,
+          };
+
+    for (let s = 0; s < subSteps; s++) {
+      dense.push(catmullRomPoint(p0, p1, p2, p3, s / subSteps));
+    }
+  }
+  dense.push(pts[pts.length - 1]);
+  if (dense.length < 2) return dense;
+
+  const resampled: Point2D[] = [dense[0]];
+  let accumulated = 0;
+  let prevPt = dense[0];
+
+  for (let i = 1; i < dense.length; i++) {
+    const currPt = dense[i];
+    let d = distanceBetween(prevPt, currPt);
+    while (accumulated + d >= stepSizeMm && d > 1e-6) {
+      const remain = stepSizeMm - accumulated;
+      const ratio = remain / d;
+      const interp = {
+        x: prevPt.x + (currPt.x - prevPt.x) * ratio,
+        y: prevPt.y + (currPt.y - prevPt.y) * ratio,
+      };
+      resampled.push(interp);
+      prevPt = interp;
+      d = distanceBetween(prevPt, currPt);
+      accumulated = 0;
+    }
+    accumulated += d;
+    prevPt = currPt;
+  }
+
+  const lastDense = dense[dense.length - 1];
+  if (distanceBetween(resampled[resampled.length - 1], lastDense) > 20) {
+    resampled.push(lastDense);
+  }
+  return resampled;
+}
+
 /**
  * Tractor-Trailer Bicycle Kinematic Solver.
- * Evaluates swept trajectory, outer/inner body envelopes, wheel tracks,
+ * Evaluates physically accurate forward driving and closed-loop non-holonomic reverse backing
+ * (counter-steer -> arc tracking -> straighten out), swept envelopes, wheel tracks,
  * gooseneck swing, minimum turning radius violations, and >75 deg jackknife warnings.
  */
 export function simulateSweptPath(
@@ -221,12 +224,10 @@ export function simulateSweptPath(
     return emptyResult;
   }
 
-  const smoothPath = buildSmoothPath(waypoints, 120);
-  if (smoothPath.length < 2) {
-    return emptyResult;
-  }
-
-  const isTrailer = specs.vehicleType === 'tractor-trailer' && specs.trailerLength > 0 && specs.kingpinToRear > 0;
+  const isTrailer =
+    specs.vehicleType === 'tractor-trailer' &&
+    specs.trailerLength > 0 &&
+    specs.kingpinToRear > 0;
   const L1 = Math.max(1000, specs.tractorWheelbase);
   const W1 = Math.max(1000, specs.tractorWidth);
   const FOH1 = Math.max(200, specs.tractorFrontOverhang);
@@ -236,27 +237,47 @@ export function simulateSweptPath(
 
   const L2 = Math.max(0, specs.trailerLength);
   const W2 = Math.max(1000, specs.trailerWidth || W1);
-  const Lt = Math.max(1000, specs.kingpinToRear);
-  const FOH2 = Math.max(0, specs.trailerFrontOverhang);
-  const ROH2 = Math.max(200, L2 - FOH2 - Lt);
+  const FOH2 = Math.max(0, Math.min(specs.trailerFrontOverhang, Math.max(0, L2 - 1000)));
+  const Lt = isTrailer ? Math.max(1000, Math.min(specs.kingpinToRear, Math.max(1000, L2 - FOH2))) : 1000;
+  const ROH2 = isTrailer ? Math.max(0, L2 - FOH2 - Lt) : 0;
 
   const tractorHalfTrack = Math.max(400, (W1 - 300) / 2);
   const trailerHalfTrack = Math.max(400, (W2 - 300) / 2);
 
-  // Compute initial tractor heading from first segment (reversed if first edge is reverse)
-  const firstMoveAngle = Math.atan2(
-    smoothPath[1].y - smoothPath[0].y,
-    smoothPath[1].x - smoothPath[0].x
+  // Physical maximum steering angle corresponding to specs.minTurnRadius
+  const minRearAxleR = Math.max(
+    1200,
+    Math.sqrt(Math.max(1, Rmin * Rmin - L1 * L1)) - tractorHalfTrack
   );
-  let theta1 = smoothPath[1].reverse ? normalizeAngle(firstMoveAngle + Math.PI) : firstMoveAngle;
-  let theta2 = theta1; // Initially aligned straight
+  const maxPhysicalSteerRad = Math.min((50 * Math.PI) / 180, Math.atan(L1 / minRearAxleR));
 
-  let prevKingpin: Point2D = {
-    x: smoothPath[0].x + dc * Math.cos(theta1),
-    y: smoothPath[0].y + dc * Math.sin(theta1),
-  };
+  // Group consecutive waypoint edges sharing the same reverse flag
+  interface DirectionRun {
+    points: Point2D[];
+    reverse: boolean;
+  }
+  const runs: DirectionRun[] = [];
+  for (let i = 1; i < waypoints.length; i++) {
+    const prev = waypoints[i - 1];
+    const curr = waypoints[i];
+    const rev = Boolean(curr.reverse);
+    const lastRun = runs[runs.length - 1];
+    if (lastRun && lastRun.reverse === rev) {
+      lastRun.points.push({ x: curr.x, y: curr.y });
+    } else {
+      runs.push({
+        points: [
+          { x: prev.x, y: prev.y },
+          { x: curr.x, y: curr.y },
+        ],
+        reverse: rev,
+      });
+    }
+  }
+  if (runs.length === 0) return emptyResult;
 
   const frames: SimulationFrame[] = [];
+  const smoothPath: Array<Point2D & { reverse: boolean }> = [];
   const violations: KinematicViolation[] = [];
 
   const outerEnvelopeLeft: Point2D[] = [];
@@ -274,71 +295,67 @@ export function simulateSweptPath(
   let minEncounteredTurnRadiusMm = Infinity;
   let maxArticulationDeg = 0;
 
-  for (let i = 0; i < smoothPath.length; i++) {
-    const pt = smoothPath[i];
-    const isRev = i > 0 ? pt.reverse : smoothPath[1].reverse;
+  let initialized = false;
+  let x1 = runs[0].points[0].x;
+  let y1 = runs[0].points[0].y;
+  let theta1 = 0;
+  let theta2 = 0;
+  let prevKingpin: Point2D = { x: x1, y: y1 };
 
-    let ds = 0;
-    let dTheta1 = 0;
-
-    if (i > 0) {
-      const prevPt = smoothPath[i - 1];
-      ds = distanceBetween(prevPt, pt);
-      totalDistanceMm += ds;
-
-      // Tangent angle of motion
-      let tangentAngle: number;
-      if (i < smoothPath.length - 1 && smoothPath[i + 1].reverse === isRev) {
-        tangentAngle = Math.atan2(smoothPath[i + 1].y - prevPt.y, smoothPath[i + 1].x - prevPt.x);
-      } else {
-        tangentAngle = Math.atan2(pt.y - prevPt.y, pt.x - prevPt.x);
-      }
-
-      const nextTheta1 = isRev ? normalizeAngle(tangentAngle + Math.PI) : tangentAngle;
-      dTheta1 = normalizeAngle(nextTheta1 - theta1);
-      theta1 = nextTheta1;
+  const integrateTrailerFromKingpin = (newKingpin: Point2D) => {
+    if (!isTrailer) {
+      theta2 = theta1;
+      prevKingpin = newKingpin;
+      return;
     }
+    const dxk = newKingpin.x - prevKingpin.x;
+    const dyk = newKingpin.y - prevKingpin.y;
+    const distK = Math.hypot(dxk, dyk);
+    const subSteps = Math.max(1, Math.ceil(distK / 20));
+    const stepDx = dxk / subSteps;
+    const stepDy = dyk / subSteps;
+    for (let s = 0; s < subSteps; s++) {
+      // Exact no-lateral-slip RK2 integration at the trailer rear axle
+      const k1 = (stepDy * Math.cos(theta2) - stepDx * Math.sin(theta2)) / Lt;
+      const midTheta = theta2 + 0.5 * k1;
+      const k2 = (stepDy * Math.cos(midTheta) - stepDx * Math.sin(midTheta)) / Lt;
+      theta2 = normalizeAngle(theta2 + k2);
+    }
+    prevKingpin = newKingpin;
+  };
 
+  const pushFrame = (
+    isRev: boolean,
+    ds: number,
+    dTheta1: number,
+    explicitSteerRad: number | null,
+    guidePathPt?: Point2D
+  ) => {
+    const pt: Point2D = { x: x1, y: y1 };
     const kingpin: Point2D = {
       x: pt.x + dc * Math.cos(theta1),
       y: pt.y + dc * Math.sin(theta1),
     };
 
-    // Sub-step trailer kinematic integration for high accuracy even on tight turns
-    if (i > 0 && isTrailer) {
-      const dxk = kingpin.x - prevKingpin.x;
-      const dyk = kingpin.y - prevKingpin.y;
-      const distK = Math.hypot(dxk, dyk);
-      const subSteps = Math.max(1, Math.ceil(distK / 25));
-      const stepDx = dxk / subSteps;
-      const stepDy = dyk / subSteps;
-
-      for (let s = 0; s < subSteps; s++) {
-        // RK2 Midpoint integration for dTheta2 = (dy_k * cos(theta2) - dx_k * sin(theta2)) / Lt
-        const k1 = (stepDy * Math.cos(theta2) - stepDx * Math.sin(theta2)) / Lt;
-        const midTheta = theta2 + 0.5 * k1;
-        const k2 = (stepDy * Math.cos(midTheta) - stepDx * Math.sin(midTheta)) / Lt;
-        theta2 = normalizeAngle(theta2 + k2);
-      }
-    } else if (!isTrailer) {
-      theta2 = theta1;
-    }
-
-    prevKingpin = kingpin;
-
-    // Turning radius & steering angle at this frame
     let effectiveTurnRadiusMm = Infinity;
     let steeringAngleDeg = 0;
-    if (i > 0 && ds > 1) {
-      const kappa = Math.abs(dTheta1) / ds;
-      if (kappa > 1e-7) {
-        const rearAxleTurnR = 1 / kappa;
-        // Japanese standard outer front wheel turning radius:
-        // R_outer = sqrt((R_rear + halfTrack)^2 + L1^2)
+    if (explicitSteerRad !== null) {
+      steeringAngleDeg = radToDeg(explicitSteerRad);
+      const absTan = Math.abs(Math.tan(explicitSteerRad));
+      if (absTan > 1e-6) {
+        const rearAxleTurnR = L1 / absTan;
         effectiveTurnRadiusMm = Math.sqrt(
           Math.pow(rearAxleTurnR + tractorHalfTrack, 2) + L1 * L1
         );
-        const signedKappa = dTheta1 / ds;
+      }
+    } else if (frames.length > 0 && ds > 1) {
+      const kappa = Math.abs(dTheta1) / ds;
+      if (kappa > 1e-7) {
+        const rearAxleTurnR = 1 / kappa;
+        effectiveTurnRadiusMm = Math.sqrt(
+          Math.pow(rearAxleTurnR + tractorHalfTrack, 2) + L1 * L1
+        );
+        const signedKappa = dTheta1 / (isRev ? -ds : ds);
         steeringAngleDeg = radToDeg(Math.atan(L1 * signedKappa));
       }
     }
@@ -357,9 +374,10 @@ export function simulateSweptPath(
     }
     const jackknifeViolation = isTrailer && absArtDeg > 75;
 
+    const frameIdx = frames.length;
     if (turnRadiusViolation) {
       violations.push({
-        frameIndex: i,
+        frameIndex: frameIdx,
         x: pt.x,
         y: pt.y,
         type: 'turn-radius',
@@ -369,7 +387,7 @@ export function simulateSweptPath(
     }
     if (jackknifeViolation) {
       violations.push({
-        frameIndex: i,
+        frameIndex: frameIdx,
         x: kingpin.x,
         y: kingpin.y,
         type: 'jackknife',
@@ -402,13 +420,9 @@ export function simulateSweptPath(
         localOffset(kingpin, theta2, -Lt, -trailerHalfTrack),
         localOffset(kingpin, theta2, -Lt, trailerHalfTrack),
       ];
-      trailerFrontCorners = [
-        trailerPoly.corners[0], // FL
-        trailerPoly.corners[1], // FR
-      ];
+      trailerFrontCorners = [trailerPoly.corners[0], trailerPoly.corners[1]];
     }
 
-    // Track tire trajectories
     tractorFrontLeftTireTrack.push(tractorFrontWheels[0]);
     tractorFrontRightTireTrack.push(tractorFrontWheels[1]);
     tractorRearLeftTireTrack.push(tractorRearWheels[0]);
@@ -422,35 +436,38 @@ export function simulateSweptPath(
       gooseneckRightTrack.push(trailerFrontCorners[1]);
     }
 
-    // Smooth outer/inner body envelope:
-    // On left/right turns, the tractor front outer corner traces the widest outer arc,
-    // and the trailer rear inner corner traces the deepest inner cut-in (内輪差).
-    // For DXF & vector lines, we take the tractor front outer corner on the outside of the turn,
-    // and the trailer rear inner corner (or tractor rear inner if rigid) on the inside of the turn.
-    const turningRight = steeringAngleDeg >= 0;
+    // Continuous lateral swept-envelope projection onto frame cross-section (Lipschitz-continuous across S-curve inflections)
+    const rightNx = -Math.sin(theta1);
+    const rightNy = Math.cos(theta1);
+    let minLat = Infinity;
+    let maxLat = -Infinity;
+
+    const considerCorner = (c: Point2D) => {
+      const lat = (c.x - pt.x) * rightNx + (c.y - pt.y) * rightNy;
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+    };
+    for (let ci = 0; ci < 4; ci++) considerCorner(tractorPoly.corners[ci]);
     if (isTrailer && trailerPoly) {
-      if (turningRight) {
-        outerEnvelopeLeft.push(tractorPoly.corners[0]);  // Tractor FL sweeps widest left
-        outerEnvelopeRight.push(trailerPoly.corners[2]); // Trailer RR cuts deepest right
-      } else {
-        outerEnvelopeLeft.push(trailerPoly.corners[3]);  // Trailer RL cuts deepest left
-        outerEnvelopeRight.push(tractorPoly.corners[1]); // Tractor FR sweeps widest right
-      }
-    } else {
-      if (turningRight) {
-        outerEnvelopeLeft.push(tractorPoly.corners[0]);  // FL
-        outerEnvelopeRight.push(tractorPoly.corners[2]); // RR
-      } else {
-        outerEnvelopeLeft.push(tractorPoly.corners[3]);  // RL
-        outerEnvelopeRight.push(tractorPoly.corners[1]); // FR
-      }
+      for (let ci = 0; ci < 4; ci++) considerCorner(trailerPoly.corners[ci]);
     }
+    outerEnvelopeLeft.push({
+      x: pt.x + minLat * rightNx,
+      y: pt.y + minLat * rightNy,
+    });
+    outerEnvelopeRight.push({
+      x: pt.x + maxLat * rightNx,
+      y: pt.y + maxLat * rightNy,
+    });
+
+    const pathAnchor = guidePathPt ?? pt;
+    smoothPath.push({ x: pathAnchor.x, y: pathAnchor.y, reverse: isRev });
 
     frames.push({
-      index: i,
+      index: frameIdx,
       distanceMm: totalDistanceMm,
       reverse: isRev,
-      tractorRearAxle: { x: pt.x, y: pt.y },
+      tractorRearAxle: pt,
       tractorFrontAxle,
       kingpin,
       trailerRearAxle,
@@ -468,6 +485,268 @@ export function simulateSweptPath(
       trailerRearWheels,
       trailerFrontCorners,
     });
+  };
+
+  const stepSizeMm = 120;
+
+  for (const run of runs) {
+    if (run.points.length < 2) continue;
+
+    if (!run.reverse || !isTrailer) {
+      // Forward (tractor-trailer or rigid) OR Reverse (rigid truck):
+      // Rear axle tracks smooth spline with exact heading continuity across gear cusps.
+      const runPts = initialized
+        ? [{ x: x1, y: y1 }, ...run.points.slice(1)]
+        : run.points;
+      const initTangent = initialized
+        ? run.reverse
+          ? { x: -Math.cos(theta1), y: -Math.sin(theta1) }
+          : { x: Math.cos(theta1), y: Math.sin(theta1) }
+        : null;
+
+      const curve = buildRunSmoothCurve(runPts, stepSizeMm, initTangent);
+      if (curve.length < 2) continue;
+
+      if (!initialized) {
+        x1 = curve[0].x;
+        y1 = curve[0].y;
+        const firstMoveAngle = Math.atan2(curve[1].y - curve[0].y, curve[1].x - curve[0].x);
+        theta1 = run.reverse ? normalizeAngle(firstMoveAngle + Math.PI) : firstMoveAngle;
+        theta2 = theta1;
+        prevKingpin = {
+          x: x1 + dc * Math.cos(theta1),
+          y: y1 + dc * Math.sin(theta1),
+        };
+        initialized = true;
+        pushFrame(run.reverse, 0, 0, 0);
+      }
+
+      for (let i = 1; i < curve.length; i++) {
+        const prevPt = curve[i - 1];
+        const pt = curve[i];
+        const ds = distanceBetween(prevPt, pt);
+        if (ds < 0.5) continue;
+        totalDistanceMm += ds;
+
+        const tangentAngle =
+          i < curve.length - 1
+            ? Math.atan2(curve[i + 1].y - prevPt.y, curve[i + 1].x - prevPt.x)
+            : Math.atan2(pt.y - prevPt.y, pt.x - prevPt.x);
+        const nextTheta1 = run.reverse
+          ? normalizeAngle(tangentAngle + Math.PI)
+          : tangentAngle;
+        const dTheta1 = normalizeAngle(nextTheta1 - theta1);
+
+        x1 = pt.x;
+        y1 = pt.y;
+        theta1 = nextTheta1;
+        integrateTrailerFromKingpin({
+          x: x1 + dc * Math.cos(theta1),
+          y: y1 + dc * Math.sin(theta1),
+        });
+        pushFrame(run.reverse, ds, dTheta1, null);
+      }
+      continue;
+    }
+
+    // Articulated Tractor-Trailer REVERSE (run.reverse && isTrailer):
+    // True non-holonomic closed-loop backing controller:
+    // Trailer rear axle tracks the reverse guide curve while the tractor physically
+    // counter-steers, holds articulation around curves, and chases/straightens behind the trailer.
+    if (!initialized) {
+      x1 = run.points[0].x;
+      y1 = run.points[0].y;
+      const firstMoveAngle = Math.atan2(
+        run.points[1].y - run.points[0].y,
+        run.points[1].x - run.points[0].x
+      );
+      theta1 = normalizeAngle(firstMoveAngle + Math.PI);
+      theta2 = theta1;
+      prevKingpin = {
+        x: x1 + dc * Math.cos(theta1),
+        y: y1 + dc * Math.sin(theta1),
+      };
+      initialized = true;
+      pushFrame(true, 0, 0, 0);
+    }
+
+    const r2Start: Point2D = {
+      x: prevKingpin.x - Lt * Math.cos(theta2),
+      y: prevKingpin.y - Lt * Math.sin(theta2),
+    };
+    const backDir: Point2D = { x: -Math.cos(theta2), y: -Math.sin(theta2) };
+    const cuspPt = run.points[0];
+    const tailWps = run.points.slice(1);
+    const lastWp = tailWps[tailWps.length - 1];
+
+    const relLastX = lastWp.x - r2Start.x;
+    const relLastY = lastWp.y - r2Start.y;
+    const projLast = relLastX * backDir.x + relLastY * backDir.y;
+    const latLast = Math.abs(-relLastX * backDir.y + relLastY * backDir.x);
+
+    // Determine trailer target waypoints:
+    // - Bay/gate backing or long reverse: trailer rear axle starts at r2Start and targets the user's reverse points.
+    // - Short straight pull-back (< Lt - dc): translate reverse waypoints by (r2Start - cuspPt) so vehicle backs the exact requested distance.
+    let targetWps: Point2D[];
+    if (projLast > 1400 || latLast > 1800) {
+      const filtered: Point2D[] = [];
+      for (let idx = 0; idx < tailWps.length; idx++) {
+        const w = tailWps[idx];
+        const isLast = idx === tailWps.length - 1;
+        const rx = w.x - r2Start.x;
+        const ry = w.y - r2Start.y;
+        const p = rx * backDir.x + ry * backDir.y;
+        const l = Math.abs(-rx * backDir.y + ry * backDir.x);
+        if (isLast || p > 900 || l > 1800) {
+          filtered.push(w);
+        }
+      }
+      targetWps = [r2Start, ...filtered];
+    } else {
+      const shiftX = r2Start.x - cuspPt.x;
+      const shiftY = r2Start.y - cuspPt.y;
+      targetWps = run.points.map((p) => ({ x: p.x + shiftX, y: p.y + shiftY }));
+    }
+
+    const realGuide = buildRunSmoothCurve(targetWps, stepSizeMm, backDir);
+    if (realGuide.length < 2) continue;
+
+    // Closed-loop backing parameters calibrated to vehicle geometry for critically damped straightening
+    const lookaheadMm = Math.max(4200, Math.min(10200, Lt * 0.95));
+    const lookaheadIdxOffset = Math.max(18, Math.round(lookaheadMm / stepSizeMm));
+
+    // Virtual straight lead-out extension past final waypoint so lookahead straightens the trailer cleanly upon arrival
+    const endTangent = normalizeVec(
+      realGuide[realGuide.length - 1].x - realGuide[realGuide.length - 2].x,
+      realGuide[realGuide.length - 1].y - realGuide[realGuide.length - 2].y
+    );
+    const guideWithLeadout: Point2D[] = [...realGuide];
+    const leadoutSteps = Math.ceil(Math.max(8500, lookaheadMm * 1.5) / stepSizeMm);
+    const realEndPt = realGuide[realGuide.length - 1];
+    for (let k = 1; k <= leadoutSteps; k++) {
+      guideWithLeadout.push({
+        x: realEndPt.x + endTangent.x * k * stepSizeMm,
+        y: realEndPt.y + endTangent.y * k * stepSizeMm,
+      });
+    }
+
+    const realEndIdx = realGuide.length - 1;
+    const realGuideLenMm = realEndIdx * stepSizeMm;
+    const maxSteps = Math.max(40, Math.ceil((realGuideLenMm * 1.9 + 16000) / stepSizeMm));
+    const kGamma = 2.45 / L1;
+    const maxSteerRatePerStep = 1.45 * (stepSizeMm / 1000); // crawl-speed hydraulic steering
+    let currentSteerRad = 0;
+    let progressIdx = 0;
+
+    for (let step = 0; step < maxSteps; step++) {
+      const r2: Point2D = {
+        x: prevKingpin.x - Lt * Math.cos(theta2),
+        y: prevKingpin.y - Lt * Math.sin(theta2),
+      };
+
+      // Advance monotonic closest point on guide curve
+      const searchEnd = Math.min(realEndIdx, progressIdx + 36);
+      let bestIdx = progressIdx;
+      let bestDistSq = Infinity;
+      for (let j = progressIdx; j <= searchEnd; j++) {
+        const dx = guideWithLeadout[j].x - r2.x;
+        const dy = guideWithLeadout[j].y - r2.y;
+        const dSq = dx * dx + dy * dy;
+        if (dSq < bestDistSq) {
+          bestDistSq = dSq;
+          bestIdx = j;
+        }
+      }
+      progressIdx = bestIdx;
+
+      // Stop once trailer rear axle reaches the destination waypoint
+      const distToEnd = distanceBetween(r2, realEndPt);
+      const pastEndProj =
+        (r2.x - realEndPt.x) * endTangent.x + (r2.y - realEndPt.y) * endTangent.y;
+      if (progressIdx >= realEndIdx - 1 && (distToEnd < 420 || pastEndProj >= -120)) {
+        break;
+      }
+
+      const lookIdx = Math.min(guideWithLeadout.length - 1, progressIdx + lookaheadIdxOffset);
+      const pLook = guideWithLeadout[lookIdx];
+      const lookDist = Math.max(1500, distanceBetween(r2, pLook));
+
+      // Outer loop: Pure Pursuit on the trailer rear axle -> desired articulation angle gamma_des
+      const psiLook = Math.atan2(pLook.y - r2.y, pLook.x - r2.x);
+      const psiTrailerBack = normalizeAngle(theta2 + Math.PI);
+      const alpha = normalizeAngle(psiLook - psiTrailerBack);
+      const effectiveSinAlpha =
+        Math.abs(alpha) > Math.PI / 2 ? Math.sign(alpha) : Math.sin(alpha);
+      const kappa2Des = (2 * effectiveSinAlpha) / lookDist;
+
+      const rawGammaDes = Math.atan(-Lt * kappa2Des);
+      // Normal feasible backing (including tight 90-deg site entrances) stays <= 54 deg;
+      // only if the requested reverse turn folds back past 108 deg over the tractor cab
+      // (physically impossible without pulling forward) does it fold past 75 deg and flag jackknife.
+      const impossibleFoldBack = Math.abs(alpha) > (108 * Math.PI) / 180;
+      const gammaCapRad = impossibleFoldBack ? (86 * Math.PI) / 180 : (54 * Math.PI) / 180;
+      const gammaDes = impossibleFoldBack
+        ? -Math.sign(alpha) * ((82 * Math.PI) / 180)
+        : Math.max(-gammaCapRad, Math.min(gammaCapRad, rawGammaDes));
+
+      // Inner loop: Exact feedback linearization for tractor steering angle delta
+      const gamma = normalizeAngle(theta1 - theta2);
+      const denom = Math.max(0.35, 1 + (dc / Lt) * Math.cos(gamma));
+      const tanDeltaCmd = (L1 / denom) * (Math.sin(gamma) / Lt - kGamma * (gammaDes - gamma));
+      let targetSteerRad = Math.atan(tanDeltaCmd);
+
+      // Respect physical steering lock (R_min)
+      const steerLimitRad = maxPhysicalSteerRad * 0.96;
+      targetSteerRad = Math.max(-steerLimitRad, Math.min(steerLimitRad, targetSteerRad));
+
+      if (step === 0) {
+        currentSteerRad = targetSteerRad;
+      } else {
+        const deltaDiff = targetSteerRad - currentSteerRad;
+        if (Math.abs(deltaDiff) > maxSteerRatePerStep) {
+          currentSteerRad += Math.sign(deltaDiff) * maxSteerRatePerStep;
+        } else {
+          currentSteerRad = targetSteerRad;
+        }
+      }
+
+      // Exact non-holonomic RK2 sub-step integration (tractor rear axle moves backward at -1)
+      const prevTheta1 = theta1;
+      const subSteps = 6;
+      const h = stepSizeMm / subSteps;
+      const tanDelta = Math.tan(currentSteerRad);
+      for (let s = 0; s < subSteps; s++) {
+        const dTh1 = -(h / L1) * tanDelta;
+        const midTh1 = theta1 + 0.5 * dTh1;
+        x1 -= h * Math.cos(midTh1);
+        y1 -= h * Math.sin(midTh1);
+        theta1 = normalizeAngle(theta1 + dTh1);
+        const newK: Point2D = {
+          x: x1 + dc * Math.cos(theta1),
+          y: y1 + dc * Math.sin(theta1),
+        };
+        const dxk = newK.x - prevKingpin.x;
+        const dyk = newK.y - prevKingpin.y;
+        const kt1 = (dyk * Math.cos(theta2) - dxk * Math.sin(theta2)) / Lt;
+        const midT2 = theta2 + 0.5 * kt1;
+        const kt2 = (dyk * Math.cos(midT2) - dxk * Math.sin(midT2)) / Lt;
+        theta2 = normalizeAngle(theta2 + kt2);
+        prevKingpin = newK;
+      }
+
+      totalDistanceMm += stepSizeMm;
+      const stepDTheta1 = normalizeAngle(theta1 - prevTheta1);
+      const updatedR2: Point2D = {
+        x: prevKingpin.x - Lt * Math.cos(theta2),
+        y: prevKingpin.y - Lt * Math.sin(theta2),
+      };
+      pushFrame(true, stepSizeMm, stepDTheta1, currentSteerRad, updatedR2);
+
+      // Physical mechanical stop if jackknife exceeds 105 deg
+      if (Math.abs(radToDeg(normalizeAngle(theta1 - theta2))) > 105) {
+        break;
+      }
+    }
   }
 
   return {
@@ -545,6 +824,88 @@ export function simplifyFreehandPath(
     y: Math.round(p.y),
     reverse,
   }));
+}
+
+/**
+ * Determines the physically realistic gear (Forward vs Reverse) when appending a new waypoint
+ * in interactive drawing mode. If the new segment reverses sharply (>105 deg) against the previous
+ * travel direction, automatically flips gear (Forward -> Reverse or Reverse -> Forward) so
+ * 3-point backing into construction gates never spins the tractor 180 deg in place.
+ */
+export function resolveAutoGearForNextPoint(
+  existingWaypoints: Waypoint[],
+  nextPoint: Point2D,
+  currentReverseMode: boolean
+): { reverse: boolean; autoFlipped: boolean } {
+  if (existingWaypoints.length < 2) {
+    return { reverse: currentReverseMode, autoFlipped: false };
+  }
+  const prev = existingWaypoints[existingWaypoints.length - 1];
+  const prevPrev = existingWaypoints[existingWaypoints.length - 2];
+
+  const prevDx = prev.x - prevPrev.x;
+  const prevDy = prev.y - prevPrev.y;
+  const prevLen = Math.hypot(prevDx, prevDy);
+
+  const newDx = nextPoint.x - prev.x;
+  const newDy = nextPoint.y - prev.y;
+  const newLen = Math.hypot(newDx, newDy);
+
+  if (prevLen < 800 || newLen < 500) {
+    return { reverse: currentReverseMode, autoFlipped: false };
+  }
+
+  const dot = (prevDx * newDx + prevDy * newDy) / (prevLen * newLen);
+  // cos(105 deg) ≈ -0.2588: sharp turnback indicates a gear-change cusp (pull-past -> back-in)
+  if (dot < -0.26) {
+    const prevEdgeReverse = Boolean(prev.reverse);
+    const flippedGear = !prevEdgeReverse;
+    return {
+      reverse: flippedGear,
+      autoFlipped: flippedGear !== currentReverseMode,
+    };
+  }
+
+  return { reverse: currentReverseMode, autoFlipped: false };
+}
+
+/**
+ * Scans a waypoint chain and flips gear (Forward <-> Reverse) at any physically impossible
+ * sharp reversal cusp (>105 deg turnback), preventing 180-deg tractor spins on drawn routes.
+ */
+export function assignAutoReverseCusps(waypoints: Waypoint[]): {
+  waypoints: Waypoint[];
+  cuspCount: number;
+} {
+  if (waypoints.length < 3) return { waypoints, cuspCount: 0 };
+  const result: Waypoint[] = [{ ...waypoints[0] }, { ...waypoints[1] }];
+  let currentRev = Boolean(waypoints[1].reverse);
+  let cuspCount = 0;
+
+  for (let i = 2; i < waypoints.length; i++) {
+    const p0 = result[i - 2];
+    const p1 = result[i - 1];
+    const p2 = waypoints[i];
+
+    const v1x = p1.x - p0.x;
+    const v1y = p1.y - p0.y;
+    const len1 = Math.hypot(v1x, v1y);
+
+    const v2x = p2.x - p1.x;
+    const v2y = p2.y - p1.y;
+    const len2 = Math.hypot(v2x, v2y);
+
+    if (len1 >= 800 && len2 >= 500) {
+      const dot = (v1x * v2x + v1y * v2y) / (len1 * len2);
+      if (dot < -0.26) {
+        currentRev = !currentRev;
+        cuspCount++;
+      }
+    }
+    result.push({ ...p2, reverse: currentRev });
+  }
+
+  return { waypoints: result, cuspCount };
 }
 
 function polygonsIntersect(polyA: Point2D[], polyB: Point2D[]): boolean {
@@ -641,8 +1002,35 @@ function wallSegmentCorners(a: Point2D, b: Point2D, halfThickness: number): Poin
   ];
 }
 
+interface Box2D {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+function computePolyBox(poly: Point2D[]): Box2D {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i];
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return { minX, maxX, minY, maxY };
+}
+
+function boxesOverlap(a: Box2D, b: Box2D): boolean {
+  return a.minX <= b.maxX && a.maxX >= b.minX && a.minY <= b.maxY && a.maxY >= b.minY;
+}
+
 /**
  * Checks every swept vehicle frame against user-drawn walls, buildings, trees, and poles.
+ * Uses precomputed obstacle geometry + AABB broad-phase pruning for ~10-30x faster checks.
  */
 export function detectObstacleCollisions(
   frames: SimulationFrame[],
@@ -651,59 +1039,127 @@ export function detectObstacleCollisions(
   if (frames.length === 0 || obstacles.length === 0) return [];
   const collisions: ObstacleCollision[] = [];
 
-  for (const obs of obstacles) {
-    let hitFound = false;
-    for (let fIdx = 0; fIdx < frames.length && !hitFound; fIdx++) {
-      const frame = frames[fIdx];
-      const vehPolys = frame.trailerPoly
-        ? [frame.tractorPoly.corners, frame.trailerPoly.corners]
-        : [frame.tractorPoly.corners];
+  // Broad-phase: precompute per-frame vehicle boxes once
+  const frameCount = frames.length;
+  const tractorBoxes: Box2D[] = new Array(frameCount);
+  const trailerBoxes: Array<Box2D | null> = new Array(frameCount);
+  for (let i = 0; i < frameCount; i++) {
+    tractorBoxes[i] = computePolyBox(frames[i].tractorPoly.corners);
+    trailerBoxes[i] = frames[i].trailerPoly
+      ? computePolyBox(frames[i].trailerPoly!.corners)
+      : null;
+  }
 
-      for (const vPoly of vehPolys) {
-        if (obs.kind === 'building' && obs.center) {
-          const bPoly = obstacleBuildingCorners(obs);
-          if (polygonsIntersect(vPoly, bPoly)) {
+  for (const obs of obstacles) {
+    if (obs.kind === 'building' && obs.center) {
+      const bPoly = obstacleBuildingCorners(obs);
+      const bBox = computePolyBox(bPoly);
+      for (let fIdx = 0; fIdx < frameCount; fIdx++) {
+        const frame = frames[fIdx];
+        const hitTractor =
+          boxesOverlap(tractorBoxes[fIdx], bBox) &&
+          polygonsIntersect(frame.tractorPoly.corners, bPoly);
+        const hitTrailer =
+          !hitTractor &&
+          frame.trailerPoly !== null &&
+          trailerBoxes[fIdx] !== null &&
+          boxesOverlap(trailerBoxes[fIdx]!, bBox) &&
+          polygonsIntersect(frame.trailerPoly.corners, bPoly);
+        if (hitTractor || hitTrailer) {
+          collisions.push({
+            obstacleId: obs.id,
+            obstacleLabel: obs.label,
+            frameIndex: fIdx,
+            x: obs.center.x,
+            y: obs.center.y,
+          });
+          break;
+        }
+      }
+    } else if (obs.kind === 'wall' && obs.points && obs.points.length >= 2) {
+      const halfT = (obs.thicknessMm ?? 250) / 2;
+      const segs: Array<{ poly: Point2D[]; box: Box2D; midX: number; midY: number }> = [];
+      let wallMinX = Infinity,
+        wallMaxX = -Infinity,
+        wallMinY = Infinity,
+        wallMaxY = -Infinity;
+
+      for (let s = 0; s < obs.points.length - 1; s++) {
+        const a = obs.points[s];
+        const b = obs.points[s + 1];
+        const poly = wallSegmentCorners(a, b, halfT);
+        const box = computePolyBox(poly);
+        if (box.minX < wallMinX) wallMinX = box.minX;
+        if (box.maxX > wallMaxX) wallMaxX = box.maxX;
+        if (box.minY < wallMinY) wallMinY = box.minY;
+        if (box.maxY > wallMaxY) wallMaxY = box.maxY;
+        segs.push({ poly, box, midX: (a.x + b.x) / 2, midY: (a.y + b.y) / 2 });
+      }
+      const wallBox: Box2D = { minX: wallMinX, maxX: wallMaxX, minY: wallMinY, maxY: wallMaxY };
+
+      let hitFound = false;
+      for (let fIdx = 0; fIdx < frameCount && !hitFound; fIdx++) {
+        const frame = frames[fIdx];
+        const tOverlap = boxesOverlap(tractorBoxes[fIdx], wallBox);
+        const trOverlap =
+          frame.trailerPoly !== null &&
+          trailerBoxes[fIdx] !== null &&
+          boxesOverlap(trailerBoxes[fIdx]!, wallBox);
+        if (!tOverlap && !trOverlap) continue;
+
+        for (let s = 0; s < segs.length; s++) {
+          const seg = segs[s];
+          const hitTractor =
+            tOverlap &&
+            boxesOverlap(tractorBoxes[fIdx], seg.box) &&
+            polygonsIntersect(frame.tractorPoly.corners, seg.poly);
+          const hitTrailer =
+            !hitTractor &&
+            trOverlap &&
+            boxesOverlap(trailerBoxes[fIdx]!, seg.box) &&
+            polygonsIntersect(frame.trailerPoly!.corners, seg.poly);
+          if (hitTractor || hitTrailer) {
             collisions.push({
               obstacleId: obs.id,
               obstacleLabel: obs.label,
               frameIndex: fIdx,
-              x: obs.center.x,
-              y: obs.center.y,
-            });
-            hitFound = true;
-            break;
-          }
-        } else if (obs.kind === 'wall' && obs.points && obs.points.length >= 2) {
-          const halfT = (obs.thicknessMm ?? 250) / 2;
-          for (let s = 0; s < obs.points.length - 1; s++) {
-            const wPoly = wallSegmentCorners(obs.points[s], obs.points[s + 1], halfT);
-            if (polygonsIntersect(vPoly, wPoly)) {
-              collisions.push({
-                obstacleId: obs.id,
-                obstacleLabel: obs.label,
-                frameIndex: fIdx,
-                x: (obs.points[s].x + obs.points[s + 1].x) / 2,
-                y: (obs.points[s].y + obs.points[s + 1].y) / 2,
-              });
-              hitFound = true;
-              break;
-            }
-          }
-        } else if ((obs.kind === 'tree' || obs.kind === 'pole') && obs.center) {
-          const rad = obs.kind === 'tree' ? (obs.radiusMm ?? 900) * 0.35 : obs.radiusMm ?? 300;
-          if (polygonIntersectsCircle(vPoly, obs.center, rad)) {
-            collisions.push({
-              obstacleId: obs.id,
-              obstacleLabel: obs.label,
-              frameIndex: fIdx,
-              x: obs.center.x,
-              y: obs.center.y,
+              x: seg.midX,
+              y: seg.midY,
             });
             hitFound = true;
             break;
           }
         }
-        if (hitFound) break;
+      }
+    } else if ((obs.kind === 'tree' || obs.kind === 'pole') && obs.center) {
+      const rad = obs.kind === 'tree' ? (obs.radiusMm ?? 900) * 0.35 : obs.radiusMm ?? 300;
+      const cBox: Box2D = {
+        minX: obs.center.x - rad,
+        maxX: obs.center.x + rad,
+        minY: obs.center.y - rad,
+        maxY: obs.center.y + rad,
+      };
+      for (let fIdx = 0; fIdx < frameCount; fIdx++) {
+        const frame = frames[fIdx];
+        const hitTractor =
+          boxesOverlap(tractorBoxes[fIdx], cBox) &&
+          polygonIntersectsCircle(frame.tractorPoly.corners, obs.center, rad);
+        const hitTrailer =
+          !hitTractor &&
+          frame.trailerPoly !== null &&
+          trailerBoxes[fIdx] !== null &&
+          boxesOverlap(trailerBoxes[fIdx]!, cBox) &&
+          polygonIntersectsCircle(frame.trailerPoly.corners, obs.center, rad);
+        if (hitTractor || hitTrailer) {
+          collisions.push({
+            obstacleId: obs.id,
+            obstacleLabel: obs.label,
+            frameIndex: fIdx,
+            x: obs.center.x,
+            y: obs.center.y,
+          });
+          break;
+        }
       }
     }
   }

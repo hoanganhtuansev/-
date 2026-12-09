@@ -1,8 +1,29 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-sans: "Plus Jakarta Sans", "Noto Sans JP", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root {
+  --cad-panel: #f4f5f7;
+  --cad-surface: #ffffff;
+  --cad-canvas: #ffffff;
+  --cad-border: #e4e4e7;
+  --cad-grid-minor: #f1f5f9;
+  --cad-grid-major: #e2e8f0;
+  --cad-accent: #2563eb;
+}
+
+.dark {
+  --cad-panel: #18181b;
+  --cad-surface: #1f1f23;
+  --cad-canvas: #111113;
+  --cad-border: #27272a;
+  --cad-grid-minor: #1b1b1f;
+  --cad-grid-major: #242429;
+  --cad-accent: #2563eb;
 }
 
 @layer base {
@@ -11,8 +32,15 @@
   #root {
     height: 100%;
     font-family: var(--font-sans);
-    background-color: #f8fafc;
-    color: #0f172a;
+    background-color: var(--cad-canvas);
+    color: #18181b;
+  }
+
+  .dark html,
+  .dark body,
+  .dark #root {
+    background-color: #111113;
+    color: #f4f4f5;
   }
 
   .tabular-nums {
@@ -29,9 +57,16 @@
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
+  background: #d4d4d8;
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
+  background: #a1a1aa;
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: #3f3f46;
+}
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: #52525b;
 }

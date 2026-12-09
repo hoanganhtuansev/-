@@ -1,14 +1,16 @@
 export type VehicleType = 'rigid' | 'tractor-trailer';
+export type VehicleBodyStyle = 'cargo' | 'container' | 'lowbed' | 'crane';
 
 export interface VehicleSpecs {
   id: string;
   name: string;
   nameVi: string;
   vehicleType: VehicleType;
-  // Tractor / Rigid Truck dimensions (all in mm)
+  bodyStyle?: VehicleBodyStyle;
+  // Tractor / Rigid Truck / Crane dimensions (all in mm)
   tractorWheelbase: number;      // ホイールベース L1
   tractorWidth: number;          // トラクタ全幅 W1
-  tractorFrontOverhang: number;  // フロントオーバーハング FOH1
+  tractorFrontOverhang: number;  // フロントオーバーハング FOH1 (incl. crane boom tip)
   tractorRearOverhang: number;   // リアオーバーハング ROH1
   couplerOffset: number;         // カプラオフセット (positive = forward of rear axle)
   minTurnRadius: number;         // 最小回転半径 R_min (outer front wheel)
@@ -87,16 +89,18 @@ export interface SimulationResult {
   maxArticulationDeg: number;
 }
 
-export type ViewMode = '2d' | '3d' | 'split';
+export type ViewMode = '2d' | '3d' | 'split' | 'gmap';
 export type CameraPreset3D = 'orbit' | 'top' | 'chase' | 'driver';
 export type ObstacleKind = 'wall' | 'building' | 'tree' | 'pole';
+export type BarrierStyle = 'curb' | 'guardrail' | 'wall';
 export type WorkspaceSourceMode = 'blank' | 'pdf' | 'image' | 'cad' | 'sample';
 
 export interface SiteObstacle {
   id: string;
   kind: ObstacleKind;
+  barrierStyle?: BarrierStyle;
   label: string;
-  // For 'wall': polyline points in world mm
+  // For 'wall' (also curb/guardrail): polyline points in world mm
   points?: Point2D[];
   thicknessMm?: number;
   // For 'building', 'tree', 'pole': center in world mm
@@ -172,6 +176,7 @@ export interface BackgroundImageState {
   opacity: number;
   pageNumber?: number;
   totalPages?: number;
+  vectorPolylines?: Array<{ points: Point2D[]; closed: boolean }>;
 }
 
 export interface ChatMessage {
@@ -181,7 +186,152 @@ export interface ChatMessage {
   fileName?: string;
   timestamp: string;
   appliedSpecsName?: string;
+  extractedSpecs?: VehicleSpecs;
 }
+
+export function inferVehicleBodyStyle(specs: VehicleSpecs): VehicleBodyStyle {
+  if (specs.bodyStyle) return specs.bodyStyle;
+  const text = `${specs.id} ${specs.name} ${specs.nameVi}`.toLowerCase();
+  if (text.includes('crane') || text.includes('クレーン') || text.includes('ラフター') || text.includes('cẩu')) {
+    return 'crane';
+  }
+  if (specs.vehicleType === 'tractor-trailer') {
+    if (
+      text.includes('35t') ||
+      text.includes('lowbed') ||
+      text.includes('低床') ||
+      text.includes('sàn thấp') ||
+      specs.trailerWidth > 2600 ||
+      specs.trailerAxleCount >= 3
+    ) {
+      return 'lowbed';
+    }
+    return 'container';
+  }
+  return 'cargo';
+}
+
+export type CargoKind = 'bess' | 'transformer' | 'cabinet' | 'custom';
+
+export interface CargoPayloadSpec {
+  enabled: boolean;
+  kind: CargoKind;
+  name: string;
+  nameVi: string;
+  lengthMm: number;
+  widthMm: number;
+  heightMm: number;
+  weightTon: number;
+  /** Offset from rear of trailer/deck (mm), 0 = centered on deck */
+  offsetFromCenterMm: number;
+}
+
+export type OutriggerMode = 'stowed' | 'min' | 'mid' | 'full';
+
+export interface CraneLiftConfig {
+  /** Whether the crane is deployed on outriggers in lifting mode (false = road travel mode) */
+  workMode: boolean;
+  ratedCapacityTon: number;
+  counterweightTon: number;
+  outriggerMode: OutriggerMode;
+  outriggerMaxSpanMm: number;
+  outriggerSpanMm: number;
+  boomMinLengthM: number;
+  boomMaxLengthM: number;
+  boomLengthM: number;
+  boomAngleDeg: number; // 15..82
+  slewAngleDeg: number; // -180..180 (0 = straight ahead of carrier)
+  hookDropM: number;    // vertical cable length below boom tip
+  attachCargoToHook: boolean;
+  targetRadiusM: number;
+  targetLiftHeightM: number;
+}
+
+export interface TerrainSlopeConfig {
+  enabled: boolean;
+  /** Longitudinal road/ramp slope in % (-15 to +15) */
+  gradePercent: number;
+  /** Lateral cross-slope / banking in % (-6 to +6) */
+  crossSlopePercent: number;
+  /** Direction of uphill climb in CAD degrees (0 = +X East, 90 = +Y South) */
+  directionDeg: number;
+  /** World coordinate projection along slope direction where ramp begins (mm) */
+  rampStartMm: number;
+  /** Length of sloped ramp transition (mm); 0 = uniform tilted plane across entire site */
+  rampLengthMm: number;
+}
+
+export const CARGO_PRESETS: Array<Omit<CargoPayloadSpec, 'enabled' | 'offsetFromCenterMm'>> = [
+  {
+    kind: 'bess',
+    name: '20ft BESS コンテナ蓄電池 (28t)',
+    nameVi: 'Container pin lưu trữ BESS 20ft (28 tấn)',
+    lengthMm: 6058,
+    widthMm: 2438,
+    heightMm: 2896,
+    weightTon: 28.0,
+  },
+  {
+    kind: 'bess',
+    name: '大型 BESS ユニット Megapack級 (36t)',
+    nameVi: 'Khối BESS công suất lớn Megapack (36 tấn)',
+    lengthMm: 7200,
+    widthMm: 2550,
+    heightMm: 2850,
+    weightTon: 36.0,
+  },
+  {
+    kind: 'cabinet',
+    name: 'PCS パワコン盤・受変電キュービクル (8.5t)',
+    nameVi: 'Tủ điện PCS / Tủ biến tần BESS (8.5 tấn)',
+    lengthMm: 3200,
+    widthMm: 2200,
+    heightMm: 2450,
+    weightTon: 8.5,
+  },
+  {
+    kind: 'transformer',
+    name: '特高変圧器 トランス (16t)',
+    nameVi: 'Máy biến áp trạm (16 tấn)',
+    lengthMm: 3800,
+    widthMm: 2350,
+    heightMm: 2650,
+    weightTon: 16.0,
+  },
+];
+
+export const DEFAULT_CARGO_SPEC: CargoPayloadSpec = {
+  enabled: false,
+  ...CARGO_PRESETS[0],
+  offsetFromCenterMm: 0,
+};
+
+export const DEFAULT_CRANE_LIFT_CONFIG: CraneLiftConfig = {
+  workMode: false,
+  ratedCapacityTon: 25,
+  counterweightTon: 4.8,
+  outriggerMode: 'full',
+  outriggerMaxSpanMm: 6600,
+  outriggerSpanMm: 6600,
+  boomMinLengthM: 9.3,
+  boomMaxLengthM: 30.5,
+  boomLengthM: 16.0,
+  boomAngleDeg: 58,
+  slewAngleDeg: 35,
+  hookDropM: 4.5,
+  attachCargoToHook: true,
+  targetRadiusM: 8.5,
+  targetLiftHeightM: 6.0,
+};
+
+export const DEFAULT_TERRAIN_SLOPE: TerrainSlopeConfig = {
+  enabled: false,
+  gradePercent: 6.0,
+  crossSlopePercent: 0,
+  directionDeg: 0,
+  rampStartMm: -5000,
+  rampLengthMm: 25000,
+};
 
 export const VEHICLE_PRESETS: VehicleSpecs[] = [
   {
@@ -189,6 +339,7 @@ export const VEHICLE_PRESETS: VehicleSpecs[] = [
     name: '4tトラック (標準ボディ)',
     nameVi: 'Xe tải 4 tấn (Thùng tiêu chuẩn)',
     vehicleType: 'rigid',
+    bodyStyle: 'cargo',
     tractorWheelbase: 3800,
     tractorWidth: 2200,
     tractorFrontOverhang: 1180,
@@ -206,6 +357,7 @@ export const VEHICLE_PRESETS: VehicleSpecs[] = [
     name: '10tトラック (大型カーゴ)',
     nameVi: 'Xe tải 10 tấn (Thùng dài 12m)',
     vehicleType: 'rigid',
+    bodyStyle: 'cargo',
     tractorWheelbase: 5900,
     tractorWidth: 2490,
     tractorFrontOverhang: 1450,
@@ -223,6 +375,7 @@ export const VEHICLE_PRESETS: VehicleSpecs[] = [
     name: '20ft セミトレーラー (海上コンテナ)',
     nameVi: 'Đầu kéo rơ-moóc 20ft (Container)',
     vehicleType: 'tractor-trailer',
+    bodyStyle: 'container',
     tractorWheelbase: 3800,
     tractorWidth: 2490,
     tractorFrontOverhang: 1420,
@@ -240,6 +393,7 @@ export const VEHICLE_PRESETS: VehicleSpecs[] = [
     name: '35t 低床16輪セミトレーラー',
     nameVi: 'Rơ-moóc sàn thấp 16 bánh 35 tấn',
     vehicleType: 'tractor-trailer',
+    bodyStyle: 'lowbed',
     tractorWheelbase: 4100,
     tractorWidth: 2490,
     tractorFrontOverhang: 1450,
@@ -251,5 +405,41 @@ export const VEHICLE_PRESETS: VehicleSpecs[] = [
     kingpinToRear: 10200,
     trailerFrontOverhang: 1550,
     trailerAxleCount: 4,
+  },
+  {
+    id: 'preset-crane-25t',
+    name: '25t ラフタークレーン (移動式クレーン)',
+    nameVi: 'Xe cẩu bánh lốp 25 tấn (クレーン)',
+    vehicleType: 'rigid',
+    bodyStyle: 'crane',
+    tractorWheelbase: 3650,
+    tractorWidth: 2620,
+    tractorFrontOverhang: 4150,
+    tractorRearOverhang: 3350,
+    couplerOffset: 0,
+    minTurnRadius: 5300,
+    trailerLength: 0,
+    trailerWidth: 0,
+    kingpinToRear: 0,
+    trailerFrontOverhang: 0,
+    trailerAxleCount: 0,
+  },
+  {
+    id: 'preset-crane-70t',
+    name: '70t ラフタークレーン (BESS揚重対応)',
+    nameVi: 'Xe cẩu 70 tấn chuyên cẩu BESS (クレーン)',
+    vehicleType: 'rigid',
+    bodyStyle: 'crane',
+    tractorWheelbase: 4200,
+    tractorWidth: 2990,
+    tractorFrontOverhang: 5100,
+    tractorRearOverhang: 3900,
+    couplerOffset: 0,
+    minTurnRadius: 6500,
+    trailerLength: 0,
+    trailerWidth: 0,
+    kingpinToRear: 0,
+    trailerFrontOverhang: 0,
+    trailerAxleCount: 0,
   },
 ];

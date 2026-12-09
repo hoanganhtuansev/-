@@ -19,7 +19,7 @@ export const DEMO_ROAD_POLYLINES: Point2D[][] = [
   // Top curb of main horizontal road
   [
     { x: -26000, y: -4500 },
-    { x: 32000, y: -4500 },
+    { x: 35500, y: -4500 },
   ],
   // Bottom-left curb turning down into gate left edge (with R=2500mm fillet centered at (8000, 7000))
   [
@@ -31,7 +31,7 @@ export const DEMO_ROAD_POLYLINES: Point2D[][] = [
   [
     { x: 19500, y: 23000 },
     ...buildArc(22000, 7000, 2500, 180, 270, 14),
-    { x: 32000, y: 4500 },
+    { x: 35500, y: 4500 },
   ],
 ];
 
@@ -41,12 +41,11 @@ export const DEMO_GATE_PILLARS: Array<{ x: number; y: number; w: number; h: numb
 ];
 
 export const DEFAULT_DEMO_WAYPOINTS: Waypoint[] = [
-  { id: 'wp-1', x: -10500, y: 800, reverse: false },
-  { id: 'wp-2', x: 1500, y: 600, reverse: false },
-  { id: 'wp-3', x: 10500, y: 1200, reverse: false },
-  { id: 'wp-4', x: 14700, y: 5500, reverse: false },
-  { id: 'wp-5', x: 15000, y: 12800, reverse: false },
-  { id: 'wp-6', x: 15000, y: 20500, reverse: false },
+  { id: 'wp-1', x: -11000, y: 2000, reverse: false },
+  { id: 'wp-2', x: 10000, y: 2000, reverse: false },
+  { id: 'wp-3', x: 29500, y: 2000, reverse: false },
+  { id: 'wp-4', x: 15600, y: 7200, reverse: true },
+  { id: 'wp-5', x: 15000, y: 20500, reverse: true },
 ];
 
 export const DEFAULT_DEMO_OBSTACLES: SiteObstacle[] = [

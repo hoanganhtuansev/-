@@ -19,6 +19,7 @@ import {
   X,
   PenTool,
   Spline,
+  RotateCw,
 } from 'lucide-react';
 import type {
   BackgroundImageState,
@@ -38,6 +39,7 @@ interface ImportWorkspaceTabProps {
   onChangePdfPage: (pageNumber: number) => void;
   onUpdateBgOpacity: (opacity: number) => void;
   onUpdateBgScale: (mmPerPixel: number) => void;
+  onUpdateBgRealWidthM: (widthM: number) => void;
   onUpdateBgRotationDeg: (deg: number) => void;
   onRemoveBgImage: () => void;
   cadDrawing: CadDrawingState | null;
@@ -50,6 +52,7 @@ interface ImportWorkspaceTabProps {
   onRemoveCad: () => void;
   dwgNotice: string | null;
   onDismissDwgNotice: () => void;
+  isCadLoading?: boolean;
   obstacles: SiteObstacle[];
   onChangeObstacles: (next: SiteObstacle[]) => void;
   selectedObstacleId: string | null;
@@ -60,6 +63,8 @@ interface ImportWorkspaceTabProps {
   isCalibrating: boolean;
   onStartCalibration: () => void;
   onCancelCalibration: () => void;
+  isRotatingAlign?: boolean;
+  onStartRotateAlign?: () => void;
   onResetSampleReference: () => void;
 }
 
@@ -72,6 +77,7 @@ export const ImportWorkspaceTab: React.FC<ImportWorkspaceTabProps> = ({
   onChangePdfPage,
   onUpdateBgOpacity,
   onUpdateBgScale,
+  onUpdateBgRealWidthM,
   onUpdateBgRotationDeg,
   onRemoveBgImage,
   cadDrawing,
@@ -84,6 +90,7 @@ export const ImportWorkspaceTab: React.FC<ImportWorkspaceTabProps> = ({
   onRemoveCad,
   dwgNotice,
   onDismissDwgNotice,
+  isCadLoading = false,
   obstacles,
   onChangeObstacles,
   selectedObstacleId,
@@ -94,6 +101,8 @@ export const ImportWorkspaceTab: React.FC<ImportWorkspaceTabProps> = ({
   isCalibrating,
   onStartCalibration,
   onCancelCalibration,
+  isRotatingAlign = false,
+  onStartRotateAlign,
   onResetSampleReference,
 }) => {
   const pdfInputRef = useRef<HTMLInputElement>(null);
@@ -110,7 +119,7 @@ export const ImportWorkspaceTab: React.FC<ImportWorkspaceTabProps> = ({
     { id: 'blank', label: 'Bản vẽ trắng', icon: <FileSpreadsheet className="w-3.5 h-3.5" /> },
     { id: 'pdf', label: 'File PDF', icon: <FileText className="w-3.5 h-3.5" /> },
     { id: 'image', label: 'Ảnh / Drone', icon: <ImageIcon className="w-3.5 h-3.5" /> },
-    { id: 'cad', label: 'CAD (DXF)', icon: <FileCode2 className="w-3.5 h-3.5" /> },
+    { id: 'cad', label: 'CAD (DXF / DWG)', icon: <FileCode2 className="w-3.5 h-3.5" /> },
     { id: 'sample', label: 'Mẫu tham khảo', icon: <MapIcon className="w-3.5 h-3.5" /> },
   ];
 
@@ -235,27 +244,40 @@ export const ImportWorkspaceTab: React.FC<ImportWorkspaceTabProps> = ({
         {/* Mode: PDF */}
         {workspaceSource === 'pdf' && (
           <div className="p-3 bg-slate-50 border border-slate-200 rounded space-y-2.5 text-xs">
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-1.5">
               <button
                 type="button"
                 onClick={() => pdfInputRef.current?.click()}
-                className="flex items-center justify-center gap-1.5 px-2.5 py-2 font-medium bg-white border border-slate-300 hover:bg-slate-100 text-slate-900 rounded cursor-pointer"
+                className="flex items-center justify-center gap-1 px-2 py-2 font-medium bg-white border border-slate-300 hover:bg-slate-100 text-slate-900 rounded cursor-pointer"
               >
-                <Upload className="w-3.5 h-3.5 text-sky-600" />
-                <span>Tải file PDF</span>
+                <Upload className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                <span>Tải PDF</span>
               </button>
               <button
                 type="button"
                 disabled={!bgImage}
                 onClick={isCalibrating ? onCancelCalibration : onStartCalibration}
-                className={`flex items-center justify-center gap-1.5 px-2.5 py-2 font-medium border rounded cursor-pointer disabled:opacity-40 ${
+                className={`flex items-center justify-center gap-1 px-2 py-2 font-medium border rounded cursor-pointer disabled:opacity-40 ${
                   isCalibrating
                     ? 'border-amber-600 bg-amber-50 text-amber-800'
                     : 'border-sky-600 bg-sky-600 text-white hover:bg-sky-700'
                 }`}
               >
-                <Ruler className="w-3.5 h-3.5" />
+                <Ruler className="w-3.5 h-3.5 shrink-0" />
                 <span>{isCalibrating ? 'Hủy đo' : 'Scale 2 điểm'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={!bgImage}
+                onClick={isRotatingAlign ? onCancelCalibration : onStartRotateAlign}
+                className={`flex items-center justify-center gap-1 px-2 py-2 font-medium border rounded cursor-pointer disabled:opacity-40 ${
+                  isRotatingAlign
+                    ? 'border-violet-600 bg-violet-50 text-violet-900'
+                    : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-100'
+                }`}
+              >
+                <RotateCw className="w-3.5 h-3.5 shrink-0 text-violet-600" />
+                <span>Chỉnh góc</span>
               </button>
             </div>
 
@@ -302,29 +324,53 @@ export const ImportWorkspaceTab: React.FC<ImportWorkspaceTabProps> = ({
                   </div>
                 )}
 
-                <div className="grid grid-cols-2 gap-2">
+                <div className="px-2 py-1 bg-white border border-slate-200 rounded text-[11px] font-mono tabular-nums text-slate-700 flex items-center justify-between gap-2">
+                  <span>
+                    Khổ thực: {((bgImage.naturalWidth * bgImage.mmPerPixel) / 1000).toFixed(2)}m ×{' '}
+                    {((bgImage.naturalHeight * bgImage.mmPerPixel) / 1000).toFixed(2)}m
+                  </span>
+                  <span className="text-[10px] text-slate-400">
+                    {bgImage.naturalWidth}×{bgImage.naturalHeight}px
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-1.5">
                   <label className="space-y-0.5">
-                    <span className="text-[11px] text-slate-600 block">Tỷ lệ (mm/px)</span>
+                    <span className="text-[10px] text-slate-600 block">Chiều rộng (m)</span>
                     <input
                       type="number"
-                      step="0.5"
-                      min="0.1"
-                      value={Number(bgImage.mmPerPixel.toFixed(2))}
+                      step="any"
+                      min="0.5"
+                      value={Number(((bgImage.naturalWidth * bgImage.mmPerPixel) / 1000).toFixed(2))}
                       onChange={(e) => {
-                        const v = Number(e.target.value);
-                        if (v > 0) onUpdateBgScale(v);
+                        const m = Number(e.target.value);
+                        if (Number.isFinite(m) && m > 0.1) onUpdateBgRealWidthM(m);
                       }}
-                      className="w-full px-2 py-1 text-right font-mono tabular-nums text-xs border border-slate-200 rounded bg-white"
+                      className="w-full px-1.5 py-1 text-right font-mono tabular-nums text-xs border border-slate-200 rounded bg-white"
                     />
                   </label>
                   <label className="space-y-0.5">
-                    <span className="text-[11px] text-slate-600 block">Góc xoay (°)</span>
+                    <span className="text-[10px] text-slate-600 block">Tỷ lệ (mm/px)</span>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0.05"
+                      value={Number(bgImage.mmPerPixel.toFixed(3))}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v) && v > 0) onUpdateBgScale(v);
+                      }}
+                      className="w-full px-1.5 py-1 text-right font-mono tabular-nums text-xs border border-slate-200 rounded bg-white"
+                    />
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="text-[10px] text-slate-600 block">Góc xoay (°)</span>
                     <input
                       type="number"
                       step="0.5"
                       value={Number((((bgImage.rotationRad ?? 0) * 180) / Math.PI).toFixed(1))}
                       onChange={(e) => onUpdateBgRotationDeg(Number(e.target.value) || 0)}
-                      className="w-full px-2 py-1 text-right font-mono tabular-nums text-xs border border-slate-200 rounded bg-white"
+                      className="w-full px-1.5 py-1 text-right font-mono tabular-nums text-xs border border-slate-200 rounded bg-white"
                     />
                   </label>
                 </div>
@@ -347,7 +393,7 @@ export const ImportWorkspaceTab: React.FC<ImportWorkspaceTabProps> = ({
               </div>
             ) : (
               <p className="text-[11px] text-slate-500">
-                Tải bản vẽ mặt bằng PDF, sau đó nhấn "Scale 2 điểm" để chọn 2 điểm trên PDF và nhập khoảng cách + góc chuẩn.
+                Tải bản vẽ PDF, sau đó nhấn "Scale 2 điểm" chọn 2 điểm và nhập khoảng cách để scale tự động (giữ nguyên góc mặc định khi import). Dùng "Chỉnh góc" riêng khi cần xoay.
               </p>
             )}
           </div>
@@ -356,27 +402,40 @@ export const ImportWorkspaceTab: React.FC<ImportWorkspaceTabProps> = ({
         {/* Mode: Image / Drone */}
         {workspaceSource === 'image' && (
           <div className="p-3 bg-slate-50 border border-slate-200 rounded space-y-2.5 text-xs">
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-1.5">
               <button
                 type="button"
                 onClick={() => imageInputRef.current?.click()}
-                className="flex items-center justify-center gap-1.5 px-2.5 py-2 font-medium bg-white border border-slate-300 hover:bg-slate-100 text-slate-900 rounded cursor-pointer"
+                className="flex items-center justify-center gap-1 px-2 py-2 font-medium bg-white border border-slate-300 hover:bg-slate-100 text-slate-900 rounded cursor-pointer"
               >
-                <Upload className="w-3.5 h-3.5 text-sky-600" />
-                <span>Tải ảnh Drone</span>
+                <Upload className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                <span>Tải ảnh</span>
               </button>
               <button
                 type="button"
                 disabled={!bgImage}
                 onClick={isCalibrating ? onCancelCalibration : onStartCalibration}
-                className={`flex items-center justify-center gap-1.5 px-2.5 py-2 font-medium border rounded cursor-pointer disabled:opacity-40 ${
+                className={`flex items-center justify-center gap-1 px-2 py-2 font-medium border rounded cursor-pointer disabled:opacity-40 ${
                   isCalibrating
                     ? 'border-amber-600 bg-amber-50 text-amber-800'
                     : 'border-sky-600 bg-sky-600 text-white hover:bg-sky-700'
                 }`}
               >
-                <Ruler className="w-3.5 h-3.5" />
-                <span>{isCalibrating ? 'Hủy đo' : 'Scale & Xoay'}</span>
+                <Ruler className="w-3.5 h-3.5 shrink-0" />
+                <span>{isCalibrating ? 'Hủy đo' : 'Scale 2 điểm'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={!bgImage}
+                onClick={isRotatingAlign ? onCancelCalibration : onStartRotateAlign}
+                className={`flex items-center justify-center gap-1 px-2 py-2 font-medium border rounded cursor-pointer disabled:opacity-40 ${
+                  isRotatingAlign
+                    ? 'border-violet-600 bg-violet-50 text-violet-900'
+                    : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-100'
+                }`}
+              >
+                <RotateCw className="w-3.5 h-3.5 shrink-0 text-violet-600" />
+                <span>Chỉnh góc</span>
               </button>
             </div>
 
@@ -394,29 +453,53 @@ export const ImportWorkspaceTab: React.FC<ImportWorkspaceTabProps> = ({
                   </button>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2">
+                <div className="px-2 py-1 bg-white border border-slate-200 rounded text-[11px] font-mono tabular-nums text-slate-700 flex items-center justify-between gap-2">
+                  <span>
+                    Khổ thực: {((bgImage.naturalWidth * bgImage.mmPerPixel) / 1000).toFixed(2)}m ×{' '}
+                    {((bgImage.naturalHeight * bgImage.mmPerPixel) / 1000).toFixed(2)}m
+                  </span>
+                  <span className="text-[10px] text-slate-400">
+                    {bgImage.naturalWidth}×{bgImage.naturalHeight}px
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-1.5">
                   <label className="space-y-0.5">
-                    <span className="text-[11px] text-slate-600 block">Tỷ lệ (mm/px)</span>
+                    <span className="text-[10px] text-slate-600 block">Chiều rộng (m)</span>
                     <input
                       type="number"
-                      step="0.5"
-                      min="0.1"
-                      value={Number(bgImage.mmPerPixel.toFixed(2))}
+                      step="any"
+                      min="0.5"
+                      value={Number(((bgImage.naturalWidth * bgImage.mmPerPixel) / 1000).toFixed(2))}
                       onChange={(e) => {
-                        const v = Number(e.target.value);
-                        if (v > 0) onUpdateBgScale(v);
+                        const m = Number(e.target.value);
+                        if (Number.isFinite(m) && m > 0.1) onUpdateBgRealWidthM(m);
                       }}
-                      className="w-full px-2 py-1 text-right font-mono tabular-nums text-xs border border-slate-200 rounded bg-white"
+                      className="w-full px-1.5 py-1 text-right font-mono tabular-nums text-xs border border-slate-200 rounded bg-white"
                     />
                   </label>
                   <label className="space-y-0.5">
-                    <span className="text-[11px] text-slate-600 block">Góc xoay (°)</span>
+                    <span className="text-[10px] text-slate-600 block">Tỷ lệ (mm/px)</span>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0.05"
+                      value={Number(bgImage.mmPerPixel.toFixed(3))}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v) && v > 0) onUpdateBgScale(v);
+                      }}
+                      className="w-full px-1.5 py-1 text-right font-mono tabular-nums text-xs border border-slate-200 rounded bg-white"
+                    />
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="text-[10px] text-slate-600 block">Góc xoay (°)</span>
                     <input
                       type="number"
                       step="0.5"
                       value={Number((((bgImage.rotationRad ?? 0) * 180) / Math.PI).toFixed(1))}
                       onChange={(e) => onUpdateBgRotationDeg(Number(e.target.value) || 0)}
-                      className="w-full px-2 py-1 text-right font-mono tabular-nums text-xs border border-slate-200 rounded bg-white"
+                      className="w-full px-1.5 py-1 text-right font-mono tabular-nums text-xs border border-slate-200 rounded bg-white"
                     />
                   </label>
                 </div>
@@ -439,7 +522,7 @@ export const ImportWorkspaceTab: React.FC<ImportWorkspaceTabProps> = ({
               </div>
             ) : (
               <p className="text-[11px] text-slate-500">
-                Chọn ảnh chụp Flycam / Drone (PNG, JPG). Sau đó dùng "Scale & Xoay" chọn 2 điểm trên ảnh để chuẩn hóa kích thước và xoay thẳng bản vẽ.
+                Chọn ảnh chụp Flycam / Drone (PNG, JPG). Nhấn "Scale 2 điểm" chọn 2 điểm và nhập khoảng cách thực tế để chuẩn hóa tỷ lệ. Nút "Chỉnh góc" dùng riêng nếu cần xoay ảnh.
               </p>
             )}
           </div>
@@ -472,12 +555,19 @@ export const ImportWorkspaceTab: React.FC<ImportWorkspaceTabProps> = ({
               </select>
             </div>
 
+            {isCadLoading && (
+              <div className="p-2 bg-sky-50 border border-sky-200 rounded text-[11px] text-sky-900 flex items-center gap-2">
+                <span className="inline-block w-3 h-3 border-2 border-sky-600 border-t-transparent rounded-full animate-spin shrink-0" />
+                <span>Đang giải mã bản vẽ CAD (DWG / DXF)...</span>
+              </div>
+            )}
+
             {dwgNotice && (
               <div className="p-2 bg-amber-50 border border-amber-300 rounded text-[11px] text-amber-900 space-y-1">
                 <div className="flex items-start justify-between gap-2">
                   <span className="font-semibold flex items-center gap-1">
                     <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                    Định dạng DWG nhị phân
+                    Thông báo đọc file DWG / CAD
                   </span>
                   <button
                     type="button"
@@ -539,7 +629,19 @@ export const ImportWorkspaceTab: React.FC<ImportWorkspaceTabProps> = ({
                     }`}
                   >
                     <Ruler className="w-3 h-3" />
-                    <span>{isCalibrating ? 'Hủy đo' : 'Scale & Xoay 2 điểm'}</span>
+                    <span>{isCalibrating ? 'Hủy đo' : 'Scale 2 điểm'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={isRotatingAlign ? onCancelCalibration : onStartRotateAlign}
+                    className={`inline-flex items-center gap-1 px-2 py-1.5 text-[11px] font-medium border rounded cursor-pointer ${
+                      isRotatingAlign
+                        ? 'border-violet-600 bg-violet-50 text-violet-900'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <RotateCw className="w-3 h-3 text-violet-600" />
+                    <span>Chỉnh góc</span>
                   </button>
                   <button
                     type="button"
@@ -561,7 +663,7 @@ export const ImportWorkspaceTab: React.FC<ImportWorkspaceTabProps> = ({
               </div>
             ) : (
               <p className="text-[11px] text-slate-500">
-                Nhập bản vẽ vector .DXF để vẽ đường đi trực tiếp trên nền CAD. Hỗ trợ chọn 2 điểm hiệu chỉnh tỷ lệ & góc xoay.
+                Nhập trực tiếp bản vẽ vector .DWG (kể cả AutoCAD 2018+ AC1032) hoặc .DXF để vẽ đường đi trên nền CAD. Chọn "Scale 2 điểm" để hiệu chỉnh tỷ lệ hoặc dùng "Chỉnh góc" riêng khi cần xoay.
               </p>
             )}
           </div>

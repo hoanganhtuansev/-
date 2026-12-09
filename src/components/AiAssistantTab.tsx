@@ -1,5 +1,16 @@
 import React, { useRef, useState } from 'react';
-import { Upload, Send, FileText, X, Loader2, CheckCircle2, AlertCircle } from 'lucide-react';
+import {
+  Upload,
+  Send,
+  FileText,
+  X,
+  Loader2,
+  CheckCircle2,
+  AlertCircle,
+  BookmarkPlus,
+  Check,
+  RotateCcw,
+} from 'lucide-react';
 import type { ChatMessage, VehicleSpecs } from '../types/kiseki';
 
 interface AiAssistantTabProps {
@@ -7,6 +18,7 @@ interface AiAssistantTabProps {
   messages: ChatMessage[];
   onAddMessage: (msg: ChatMessage) => void;
   onApplySpecs: (nextSpecs: VehicleSpecs) => void;
+  onSaveToLibrary?: (vehicle: VehicleSpecs) => VehicleSpecs;
 }
 
 const QUICK_PROMPTS = [
@@ -20,6 +32,7 @@ export const AiAssistantTab: React.FC<AiAssistantTabProps> = ({
   messages,
   onAddMessage,
   onApplySpecs,
+  onSaveToLibrary,
 }) => {
   const [inputText, setInputText] = useState('');
   const [attachedFile, setAttachedFile] = useState<{
@@ -28,6 +41,7 @@ export const AiAssistantTab: React.FC<AiAssistantTabProps> = ({
     base64: string;
   } | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [savedMsgIds, setSavedMsgIds] = useState<Record<string, boolean>>({});
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -101,13 +115,19 @@ export const AiAssistantTab: React.FC<AiAssistantTabProps> = ({
       }
 
       let appliedName: string | undefined;
+      let extractedVehicle: VehicleSpecs | undefined;
       if (data.shouldUpdateSpecs && data.specs) {
         const extracted = data.specs;
+        const validStyles = ['cargo', 'container', 'lowbed', 'crane'] as const;
+        const bodyStyle = validStyles.includes(extracted.bodyStyle)
+          ? extracted.bodyStyle
+          : undefined;
         const nextSpecs: VehicleSpecs = {
-          id: 'ai-custom',
+          id: `ai-${Date.now()}`,
           name: String(extracted.name || specs.name),
           nameVi: String(extracted.name || specs.nameVi),
           vehicleType: extracted.vehicleType === 'rigid' ? 'rigid' : 'tractor-trailer',
+          bodyStyle,
           tractorWheelbase: Number(extracted.tractorWheelbase) || specs.tractorWheelbase,
           tractorWidth: Number(extracted.tractorWidth) || specs.tractorWidth,
           tractorFrontOverhang: Number(extracted.tractorFrontOverhang) || specs.tractorFrontOverhang,
@@ -118,10 +138,11 @@ export const AiAssistantTab: React.FC<AiAssistantTabProps> = ({
           trailerWidth: Number(extracted.trailerWidth) || 0,
           kingpinToRear: Number(extracted.kingpinToRear) || 0,
           trailerFrontOverhang: Number(extracted.trailerFrontOverhang) || 0,
-          trailerAxleCount: Number(extracted.trailerAxleCount) || 2,
+          trailerAxleCount: Number(extracted.trailerAxleCount) || 0,
         };
         onApplySpecs(nextSpecs);
         appliedName = nextSpecs.name;
+        extractedVehicle = nextSpecs;
       }
 
       onAddMessage({
@@ -130,6 +151,7 @@ export const AiAssistantTab: React.FC<AiAssistantTabProps> = ({
         text: data.reply || 'Đã cập nhật thông số xe thành công. / 車両諸元を更新しました。',
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         appliedSpecsName: appliedName,
+        extractedSpecs: extractedVehicle,
       });
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : 'Lỗi kết nối Gemini API';
@@ -150,9 +172,8 @@ export const AiAssistantTab: React.FC<AiAssistantTabProps> = ({
       <div className="p-4 border-b border-slate-200 bg-slate-50/70 space-y-2.5 shrink-0">
         <div className="flex items-center justify-between">
           <h2 className="text-xs font-semibold text-slate-900">
-            仕様書・車検証 AI解析 / Đọc bản vẽ thông số
+            仕様書・URL AI解析 / Đọc thông số xe & link
           </h2>
-          <span className="text-[11px] font-mono text-slate-500">gemini-2.5-flash</span>
         </div>
 
         <input
@@ -232,9 +253,52 @@ export const AiAssistantTab: React.FC<AiAssistantTabProps> = ({
             {m.role !== 'error' && <p className="whitespace-pre-wrap">{m.text}</p>}
 
             {m.appliedSpecsName && (
-              <div className="mt-2 pt-1.5 border-t border-slate-100 flex items-center gap-1.5 text-[11px] font-medium text-emerald-700">
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>Đã đồng bộ vào 車両諸元: {m.appliedSpecsName}</span>
+              <div className="mt-2 pt-2 border-t border-slate-100 space-y-1.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-700">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span className="truncate">Đã đồng bộ vào 車両諸元: {m.appliedSpecsName}</span>
+                </div>
+
+                {m.extractedSpecs && onSaveToLibrary && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={Boolean(savedMsgIds[m.id])}
+                      onClick={() => {
+                        if (!m.extractedSpecs) return;
+                        const saved = onSaveToLibrary(m.extractedSpecs);
+                        onApplySpecs(saved);
+                        setSavedMsgIds((prev) => ({ ...prev, [m.id]: true }));
+                      }}
+                      className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2 text-[11px] font-semibold rounded transition-colors cursor-pointer ${
+                        savedMsgIds[m.id]
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 cursor-default'
+                          : 'bg-sky-600 hover:bg-sky-700 text-white'
+                      }`}
+                    >
+                      {savedMsgIds[m.id] ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>Đã thêm vào thư viện xe / 保存済</span>
+                        </>
+                      ) : (
+                        <>
+                          <BookmarkPlus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>Thêm vào thư viện xe / ライブラリへ保存</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => m.extractedSpecs && onApplySpecs({ ...m.extractedSpecs })}
+                      title="Áp dụng lại thông số này / 再適用"
+                      className="px-2 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                      <span>Dùng</span>
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -284,7 +348,7 @@ export const AiAssistantTab: React.FC<AiAssistantTabProps> = ({
                 handleSubmit();
               }
             }}
-            placeholder="Nhập kích thước xe (vd: Rơ-moóc dài 16090mm, rộng 2990mm, 4 trục)..."
+            placeholder="Nhập kích thước, tên xe (vd: Xe cẩu 25t) hoặc dán link URL thông số..."
             aria-label="Nhập câu lệnh trích xuất thông số xe"
             className="flex-1 text-xs p-2 border border-slate-200 rounded bg-slate-50 focus:bg-white focus:border-sky-600 focus:outline-none resize-none"
           />

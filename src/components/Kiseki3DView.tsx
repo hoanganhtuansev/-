@@ -1,19 +1,32 @@
-import React, { useEffect, useImperativeHandle, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { Eye, Compass, Video, Navigation } from 'lucide-react';
-import type {
-  BackgroundImageState,
-  CadDrawingState,
-  CameraPreset3D,
-  LayerVisibility,
-  ObstacleCollision,
-  SimulationResult,
-  SiteObstacle,
-  VehicleSpecs,
+import { Eye, Compass, Video, Navigation, Hand, Rotate3d, ZoomIn, ZoomOut, Maximize2 } from 'lucide-react';
+import {
+  DEFAULT_CARGO_SPEC,
+  DEFAULT_CRANE_LIFT_CONFIG,
+  DEFAULT_TERRAIN_SLOPE,
+  type BackgroundImageState,
+  type CadDrawingState,
+  type CameraPreset3D,
+  type CargoPayloadSpec,
+  type CraneLiftConfig,
+  type LayerVisibility,
+  type ObstacleCollision,
+  type SimulationResult,
+  type SiteObstacle,
+  type TerrainSlopeConfig,
+  type VehicleSpecs,
 } from '../types/kiseki';
 import { DEMO_GATE_PILLARS, DEMO_ROAD_POLYLINES } from '../utils/demoScene';
+import { useAppStore } from '../store/useAppStore';
+import {
+  applyCraneRigPose3D,
+  buildPhotorealisticVehicleRig,
+  type CraneRigHandles,
+} from '../core/vehicle3dBuilder';
+import { getTerrainElevationMm, getTerrainPitchRollRad } from '../core/cranePhysics';
 
 export interface Kiseki3DHandle {
   exportPng: () => void;
@@ -31,12 +44,15 @@ interface Kiseki3DViewProps {
   collisions: ObstacleCollision[];
   cameraPreset: CameraPreset3D;
   onChangeCameraPreset: (preset: CameraPreset3D) => void;
+  cargo?: CargoPayloadSpec;
+  craneLift?: CraneLiftConfig;
+  terrainSlope?: TerrainSlopeConfig;
   ref?: React.Ref<Kiseki3DHandle>;
 }
 
 const MM_TO_M = 0.001;
 
-// Pre-allocated scratch helpers (zero GC inside render/damp loops)
+// Pre-allocated scratch helpers (zero GC inside render loops)
 const _targetCamPos = new THREE.Vector3();
 const _targetLookAt = new THREE.Vector3();
 
@@ -61,7 +77,7 @@ function createAsphaltTexture(): THREE.CanvasTexture {
   c.height = 256;
   const ctx = c.getContext('2d');
   if (ctx) {
-    ctx.fillStyle = '#e2e8f0';
+    ctx.fillStyle = '#dfe6ee';
     ctx.fillRect(0, 0, 256, 256);
     for (let i = 0; i < 1600; i++) {
       const x = (i * 73) % 256;
@@ -77,7 +93,7 @@ function createAsphaltTexture(): THREE.CanvasTexture {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(45, 45);
+  tex.repeat.set(42, 42);
   return tex;
 }
 
@@ -86,7 +102,7 @@ function disposeGroupContents(group: THREE.Group) {
     const child = group.children[0];
     group.remove(child);
     child.traverse((obj) => {
-      if (obj instanceof THREE.Mesh || obj instanceof THREE.Line) {
+      if (obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.LineLoop) {
         obj.geometry?.dispose();
         if (Array.isArray(obj.material)) {
           obj.material.forEach((m) => m.dispose());
@@ -98,302 +114,28 @@ function disposeGroupContents(group: THREE.Group) {
   }
 }
 
-function createWheelMesh(radiusM: number, widthM: number, rimMat: THREE.Material, tireMat: THREE.Material): THREE.Group {
-  const wheelGroup = new THREE.Group();
-  const tireGeo = new THREE.CylinderGeometry(radiusM, radiusM, widthM, 18);
-  tireGeo.rotateX(Math.PI / 2);
-  const tire = new THREE.Mesh(tireGeo, tireMat);
-  tire.castShadow = true;
-  wheelGroup.add(tire);
-
-  const rimGeo = new THREE.CylinderGeometry(radiusM * 0.54, radiusM * 0.54, widthM + 0.02, 12);
-  rimGeo.rotateX(Math.PI / 2);
-  const rim = new THREE.Mesh(rimGeo, rimMat);
-  wheelGroup.add(rim);
-  return wheelGroup;
-}
-
-/**
- * Builds a composite 10+ part procedural 3D Tractor & Semitrailer rig.
- * Origin of tractorGroup = Tractor rear axle center on ground (y=0).
- * Origin of trailerGroup = Kingpin on ground (y=0).
- */
-function buildVehicleRig(specs: VehicleSpecs) {
-  const tractorGroup = new THREE.Group();
-  const trailerGroup = new THREE.Group();
-  const frontWheelSteerPivots: THREE.Group[] = [];
-  const spinWheels: THREE.Group[] = [];
-
-  const L1 = Math.max(1.5, specs.tractorWheelbase * MM_TO_M);
-  const W1 = Math.max(1.5, specs.tractorWidth * MM_TO_M);
-  const FOH1 = Math.max(0.4, specs.tractorFrontOverhang * MM_TO_M);
-  const ROH1 = Math.max(0.4, specs.tractorRearOverhang * MM_TO_M);
-  const halfTrack1 = Math.max(0.5, (W1 - 0.32) / 2);
-  const wheelR = 0.5;
-
-  const paintMat = new THREE.MeshPhysicalMaterial({
-    color: '#0284c7',
-    roughness: 0.25,
-    metalness: 0.2,
-    clearcoat: 0.85,
-    clearcoatRoughness: 0.15,
-  });
-  const chassisMat = new THREE.MeshStandardMaterial({
-    color: '#1e293b',
-    roughness: 0.65,
-    metalness: 0.55,
-  });
-  const chromeMat = new THREE.MeshStandardMaterial({
-    color: '#e2e8f0',
-    roughness: 0.16,
-    metalness: 0.92,
-  });
-  const glassMat = new THREE.MeshStandardMaterial({
-    color: '#0f172a',
-    roughness: 0.08,
-    metalness: 0.3,
-    transparent: true,
-    opacity: 0.72,
-  });
-  const tireMat = new THREE.MeshStandardMaterial({
-    color: '#18181b',
-    roughness: 0.88,
-    metalness: 0.05,
-  });
-  const headlightMat = new THREE.MeshStandardMaterial({
-    color: '#fef08a',
-    emissive: '#fef08a',
-    emissiveIntensity: 0.65,
-    roughness: 0.2,
-  });
-  const taillightMat = new THREE.MeshStandardMaterial({
-    color: '#ef4444',
-    emissive: '#dc2626',
-    emissiveIntensity: 0.55,
-    roughness: 0.3,
-  });
-
-  // 1. Tractor chassis frame rails
-  const chassisLen = L1 + FOH1 + ROH1 - 0.15;
-  const chassisGeo = new THREE.BoxGeometry(chassisLen, 0.28, W1 * 0.42);
-  const chassisMesh = new THREE.Mesh(chassisGeo, chassisMat);
-  chassisMesh.position.set((L1 + FOH1 - ROH1) / 2, wheelR + 0.12, 0);
-  chassisMesh.castShadow = true;
-  tractorGroup.add(chassisMesh);
-
-  // 2. Tractor Cab (or cargo box if rigid truck)
-  if (specs.vehicleType === 'rigid') {
-    const cabLen = Math.min(2.35, L1 * 0.45 + FOH1);
-    const cabGeo = new THREE.BoxGeometry(cabLen, 2.35, W1 * 0.96);
-    const cab = new THREE.Mesh(cabGeo, paintMat);
-    cab.position.set(L1 + FOH1 - cabLen / 2, wheelR + 1.38, 0);
-    cab.castShadow = true;
-    tractorGroup.add(cab);
-
-    // Rigid rear cargo body
-    const bodyLen = Math.max(2.0, L1 + FOH1 + ROH1 - cabLen - 0.25);
-    const bodyMat = new THREE.MeshStandardMaterial({
-      color: '#f1f5f9',
-      roughness: 0.45,
-      metalness: 0.15,
-    });
-    const cargoGeo = new THREE.BoxGeometry(bodyLen, 2.55, W1);
-    const cargo = new THREE.Mesh(cargoGeo, bodyMat);
-    cargo.position.set(-ROH1 + bodyLen / 2, wheelR + 1.55, 0);
-    cargo.castShadow = true;
-    tractorGroup.add(cargo);
-  } else {
-    // Heavy tractor cab + sleeper
-    const cabLen = Math.min(2.7, L1 * 0.55 + FOH1 * 0.8);
-    const cabGeo = new THREE.BoxGeometry(cabLen, 2.55, W1 * 0.96);
-    const cab = new THREE.Mesh(cabGeo, paintMat);
-    cab.position.set(L1 + FOH1 - cabLen / 2, wheelR + 1.52, 0);
-    cab.castShadow = true;
-    tractorGroup.add(cab);
-
-    // Aerodynamic roof fairing
-    const roofGeo = new THREE.BoxGeometry(cabLen * 0.72, 0.42, W1 * 0.88);
-    const roof = new THREE.Mesh(roofGeo, paintMat);
-    roof.position.set(L1 + FOH1 - cabLen * 0.56, wheelR + 2.98, 0);
-    roof.castShadow = true;
-    tractorGroup.add(roof);
-
-    // Chrome exhaust stacks
-    for (const side of [-1, 1]) {
-      const stackGeo = new THREE.CylinderGeometry(0.06, 0.06, 2.4, 10);
-      const stack = new THREE.Mesh(stackGeo, chromeMat);
-      stack.position.set(L1 + FOH1 - cabLen - 0.08, wheelR + 1.9, side * (W1 * 0.44));
-      tractorGroup.add(stack);
-    }
-
-    // Fifth wheel coupler plate
-    const fwGeo = new THREE.CylinderGeometry(0.45, 0.48, 0.12, 16);
-    const fw = new THREE.Mesh(fwGeo, chassisMat);
-    fw.position.set(specs.couplerOffset * MM_TO_M, wheelR + 0.34, 0);
-    tractorGroup.add(fw);
+function deformPlaneToTerrain(
+  geo: THREE.PlaneGeometry,
+  centerX: number,
+  centerZ: number,
+  rotY: number,
+  slope: TerrainSlopeConfig,
+  yOffsetM = 0
+) {
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const cos = Math.cos(rotY);
+  const sin = Math.sin(rotY);
+  for (let i = 0; i < pos.count; i++) {
+    const lx = pos.getX(i);
+    const lz = pos.getZ(i);
+    // World XZ for a mesh positioned at (centerX, 0, centerZ) rotated by rotY around Y
+    const wx = centerX + lx * cos + lz * sin;
+    const wz = centerZ - lx * sin + lz * cos;
+    const elevM = getTerrainElevationMm(wx * 1000, wz * 1000, slope) * MM_TO_M;
+    pos.setY(i, elevM + yOffsetM);
   }
-
-  // 3. Windshield, Grille, Mirrors, Bumper & Headlights
-  const windGeo = new THREE.BoxGeometry(0.08, 0.88, W1 * 0.86);
-  const wind = new THREE.Mesh(windGeo, glassMat);
-  wind.position.set(L1 + FOH1 + 0.01, wheelR + 1.98, 0);
-  tractorGroup.add(wind);
-
-  const grilleGeo = new THREE.BoxGeometry(0.08, 0.75, W1 * 0.65);
-  const grille = new THREE.Mesh(grilleGeo, chromeMat);
-  grille.position.set(L1 + FOH1 + 0.02, wheelR + 0.85, 0);
-  tractorGroup.add(grille);
-
-  const bumperGeo = new THREE.BoxGeometry(0.18, 0.32, W1 * 0.98);
-  const bumper = new THREE.Mesh(bumperGeo, chassisMat);
-  bumper.position.set(L1 + FOH1 + 0.04, wheelR + 0.12, 0);
-  tractorGroup.add(bumper);
-
-  for (const side of [-1, 1]) {
-    const hlGeo = new THREE.BoxGeometry(0.08, 0.18, 0.28);
-    const hl = new THREE.Mesh(hlGeo, headlightMat);
-    hl.position.set(L1 + FOH1 + 0.05, wheelR + 0.48, side * (W1 * 0.38));
-    tractorGroup.add(hl);
-
-    // Side mirrors
-    const mirGeo = new THREE.BoxGeometry(0.12, 0.38, 0.14);
-    const mir = new THREE.Mesh(mirGeo, chassisMat);
-    mir.position.set(L1 + FOH1 - 0.32, wheelR + 1.9, side * (W1 * 0.54));
-    tractorGroup.add(mir);
-  }
-
-  // 4. Steered front wheels & rear drive wheels
-  for (const side of [-1, 1]) {
-    const steerPivot = new THREE.Group();
-    steerPivot.position.set(L1, wheelR, side * halfTrack1);
-    const fw = createWheelMesh(wheelR, 0.32, chromeMat, tireMat);
-    steerPivot.add(fw);
-    tractorGroup.add(steerPivot);
-    frontWheelSteerPivots.push(steerPivot);
-    spinWheels.push(fw);
-
-    const rw = createWheelMesh(wheelR, 0.38, chromeMat, tireMat);
-    rw.position.set(0, wheelR, side * halfTrack1);
-    tractorGroup.add(rw);
-    spinWheels.push(rw);
-  }
-
-  // Contact shadow disc under tractor
-  const shadowGeo = new THREE.CircleGeometry(Math.max(W1, L1) * 0.58, 24);
-  shadowGeo.rotateX(-Math.PI / 2);
-  const shadowMat = new THREE.MeshBasicMaterial({
-    color: '#0f172a',
-    transparent: true,
-    opacity: 0.22,
-    depthWrite: false,
-  });
-  const tractorShadow = new THREE.Mesh(shadowGeo, shadowMat);
-  tractorShadow.position.set(L1 * 0.45, 0.014, 0);
-  tractorGroup.add(tractorShadow);
-
-  // 5. Trailer Group (if tractor-trailer)
-  if (specs.vehicleType === 'tractor-trailer' && specs.trailerLength > 0) {
-    const L2 = specs.trailerLength * MM_TO_M;
-    const W2 = (specs.trailerWidth || specs.tractorWidth) * MM_TO_M;
-    const Lt = specs.kingpinToRear * MM_TO_M;
-    const FOH2 = specs.trailerFrontOverhang * MM_TO_M;
-    const ROH2 = Math.max(0.2, L2 - FOH2 - Lt);
-    const halfTrack2 = Math.max(0.5, (W2 - 0.32) / 2);
-    const isLowbed = specs.id.includes('35t') || W2 > 2.6 || specs.trailerAxleCount >= 3;
-
-    const trailerBodyMat = new THREE.MeshStandardMaterial({
-      color: isLowbed ? '#dc2626' : '#e2e8f0',
-      roughness: 0.52,
-      metalness: isLowbed ? 0.35 : 0.18,
-    });
-    const deckMat = new THREE.MeshStandardMaterial({
-      color: '#475569',
-      roughness: 0.78,
-      metalness: 0.25,
-    });
-
-    if (isLowbed) {
-      // Gooseneck front step + lowbed main deck
-      const neckLen = FOH2 + 1.8;
-      const neckGeo = new THREE.BoxGeometry(neckLen, 0.38, W2 * 0.72);
-      const neck = new THREE.Mesh(neckGeo, trailerBodyMat);
-      neck.position.set(FOH2 - neckLen / 2, wheelR + 0.65, 0);
-      neck.castShadow = true;
-      trailerGroup.add(neck);
-
-      const deckLen = Math.max(3.0, L2 - neckLen);
-      const deckGeo = new THREE.BoxGeometry(deckLen, 0.42, W2);
-      const deck = new THREE.Mesh(deckGeo, deckMat);
-      deck.position.set(FOH2 - neckLen - deckLen / 2, wheelR + 0.35, 0);
-      deck.castShadow = true;
-      trailerGroup.add(deck);
-
-      // Side rub rails on lowbed
-      for (const side of [-1, 1]) {
-        const railGeo = new THREE.BoxGeometry(deckLen, 0.16, 0.12);
-        const rail = new THREE.Mesh(railGeo, trailerBodyMat);
-        rail.position.set(FOH2 - neckLen - deckLen / 2, wheelR + 0.58, side * (W2 / 2 - 0.06));
-        trailerGroup.add(rail);
-      }
-    } else {
-      // Standard container / box semi-trailer
-      const boxGeo = new THREE.BoxGeometry(L2, 2.65, W2);
-      const box = new THREE.Mesh(boxGeo, trailerBodyMat);
-      box.position.set(FOH2 - L2 / 2, wheelR + 1.82, 0);
-      box.castShadow = true;
-      trailerGroup.add(box);
-
-      // Steel undercarriage spine
-      const spineGeo = new THREE.BoxGeometry(L2 - 0.2, 0.28, W2 * 0.55);
-      const spine = new THREE.Mesh(spineGeo, chassisMat);
-      spine.position.set(FOH2 - L2 / 2, wheelR + 0.38, 0);
-      trailerGroup.add(spine);
-
-      // Accent stripe along container
-      for (const side of [-1, 1]) {
-        const stripeGeo = new THREE.BoxGeometry(L2 * 0.96, 0.18, 0.02);
-        const stripe = new THREE.Mesh(stripeGeo, paintMat);
-        stripe.position.set(FOH2 - L2 / 2, wheelR + 1.55, side * (W2 / 2 + 0.005));
-        trailerGroup.add(stripe);
-      }
-    }
-
-    // Rear bumper & taillights
-    const rBumperGeo = new THREE.BoxGeometry(0.14, 0.24, W2 * 0.94);
-    const rBumper = new THREE.Mesh(rBumperGeo, chassisMat);
-    rBumper.position.set(-(Lt + ROH2) + 0.05, wheelR + 0.15, 0);
-    trailerGroup.add(rBumper);
-
-    for (const side of [-1, 1]) {
-      const tlGeo = new THREE.BoxGeometry(0.06, 0.16, 0.26);
-      const tl = new THREE.Mesh(tlGeo, taillightMat);
-      tl.position.set(-(Lt + ROH2) - 0.01, wheelR + 0.45, side * (W2 * 0.38));
-      trailerGroup.add(tl);
-    }
-
-    // Multi-axle trailer wheels
-    const axleCount = Math.max(1, Math.min(6, specs.trailerAxleCount || 2));
-    const axleSpacing = 1.25;
-    const tWheelR = isLowbed ? 0.42 : 0.48;
-    for (let a = 0; a < axleCount; a++) {
-      const xOff = -Lt + (a - (axleCount - 1) / 2) * axleSpacing;
-      for (const side of [-1, 1]) {
-        const tw = createWheelMesh(tWheelR, 0.36, chromeMat, tireMat);
-        tw.position.set(xOff, tWheelR, side * halfTrack2);
-        trailerGroup.add(tw);
-        spinWheels.push(tw);
-      }
-    }
-
-    // Trailer shadow disc
-    const tShadowGeo = new THREE.CircleGeometry(L2 * 0.48, 24);
-    tShadowGeo.rotateX(-Math.PI / 2);
-    const tShadow = new THREE.Mesh(tShadowGeo, shadowMat);
-    tShadow.position.set(FOH2 - L2 / 2, 0.014, 0);
-    trailerGroup.add(tShadow);
-  }
-
-  return { tractorGroup, trailerGroup, frontWheelSteerPivots, spinWheels };
+  pos.needsUpdate = true;
+  geo.computeVertexNormals();
 }
 
 export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
@@ -407,12 +149,29 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
   collisions,
   cameraPreset,
   onChangeCameraPreset,
+  cargo = DEFAULT_CARGO_SPEC,
+  craneLift = DEFAULT_CRANE_LIFT_CONFIG,
+  terrainSlope = DEFAULT_TERRAIN_SLOPE,
   ref,
 }) => {
   const mountRef = useRef<HTMLDivElement>(null);
   const [contextLost, setContextLost] = useState(false);
+  const [navMode, setNavMode] = useState<'orbit' | 'pan'>('orbit');
+  const skipNextPresetTransitionRef = useRef(false);
 
-  // Refs synced to latest React props so WebGL initializes ONCE
+  const signedDistancesMm = useMemo(() => {
+    const out: number[] = [];
+    let acc = 0;
+    for (let i = 0; i < simulation.frames.length; i++) {
+      if (i > 0) {
+        const ds = simulation.frames[i].distanceMm - simulation.frames[i - 1].distanceMm;
+        acc += simulation.frames[i].reverse ? -ds : ds;
+      }
+      out.push(acc);
+    }
+    return out;
+  }, [simulation.frames]);
+
   const propsRef = useRef({
     specs,
     simulation,
@@ -423,6 +182,9 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
     obstacles,
     collisions,
     cameraPreset,
+    cargo,
+    craneLift,
+    terrainSlope,
   });
   propsRef.current = {
     specs,
@@ -434,7 +196,13 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
     obstacles,
     collisions,
     cameraPreset,
+    cargo,
+    craneLift,
+    terrainSlope,
   };
+
+  const { theme, locale } = useAppStore();
+  const isJa = locale === 'ja';
 
   const sceneCtxRef = useRef<{
     renderer: THREE.WebGLRenderer;
@@ -443,11 +211,16 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
     controls: OrbitControls;
     isSoftwareGl: boolean;
     requestRender: () => void;
+    groundGeo: THREE.PlaneGeometry;
+    gridGroup: THREE.Group;
     vehicleRoot: THREE.Group;
     tractorGroup: THREE.Group;
     trailerGroup: THREE.Group;
     frontSteerPivots: THREE.Group[];
     spinWheels: THREE.Group[];
+    reverseLightMat: THREE.MeshStandardMaterial;
+    craneHandles: CraneRigHandles | null;
+    rigTextures: THREE.Texture[];
     siteGroup: THREE.Group;
     bgGroup: THREE.Group;
     cadGroup: THREE.Group;
@@ -494,9 +267,8 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#dce8f5');
-    scene.fog = new THREE.Fog('#dce8f5', 65, 220);
+    scene.fog = new THREE.Fog('#dce8f5', 75, 240);
 
-    // Studio RoomEnvironment reflection map
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
     const envTex = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
     scene.environment = envTex;
@@ -506,31 +278,36 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
       45,
       (container.clientWidth || 800) / (container.clientHeight || 600),
       0.2,
-      450
+      500
     );
-    camera.position.set(-20, 30, 40);
+    camera.position.set(-8, 22, 30);
 
     const controls = new OrbitControls(camera, canvasEl);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.08;
-    controls.maxPolarAngle = Math.PI / 2 - 0.04;
+    controls.enableZoom = true;
+    controls.enablePan = true;
+    controls.screenSpacePanning = true;
+    controls.zoomSpeed = 1.15;
+    controls.panSpeed = 1.0;
+    controls.maxPolarAngle = Math.PI / 2 - 0.03;
     controls.minDistance = 4;
-    controls.maxDistance = 140;
-    controls.target.set(0, 0, 4);
+    controls.maxDistance = 180;
+    controls.target.set(10, 0, 7);
     controls.update();
 
-    // Warm/cool 3-point lighting rig
-    const hemi = new THREE.HemisphereLight('#e0f2fe', '#94a3b8', 0.9);
+    // 3-point architectural daylight rig
+    const hemi = new THREE.HemisphereLight('#e0f2fe', '#94a3b8', 0.95);
     scene.add(hemi);
 
-    const keyLight = new THREE.DirectionalLight('#fff7ed', 1.7);
-    keyLight.position.set(22, 38, -18);
+    const keyLight = new THREE.DirectionalLight('#fff7ed', 1.75);
+    keyLight.position.set(24, 42, -20);
     if (!isSoftwareGl) {
       keyLight.castShadow = true;
       keyLight.shadow.mapSize.set(1024, 1024);
       keyLight.shadow.camera.near = 2;
-      keyLight.shadow.camera.far = 110;
-      const d = 38;
+      keyLight.shadow.camera.far = 125;
+      const d = 42;
       keyLight.shadow.camera.left = -d;
       keyLight.shadow.camera.right = d;
       keyLight.shadow.camera.top = d;
@@ -540,14 +317,15 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
     }
     scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight('#bae6fd', 0.55);
-    rimLight.position.set(-25, 16, 28);
+    const rimLight = new THREE.DirectionalLight('#bae6fd', 0.58);
+    rimLight.position.set(-28, 18, 28);
     scene.add(rimLight);
 
-    // Ground plane
+    // Subdivided Deformable Terrain Ground Mesh (supports inclined ramps & cross-slope)
+    const maxAniso = renderer.capabilities.getMaxAnisotropy();
     const groundTex = createAsphaltTexture();
-    groundTex.anisotropy = renderer.capabilities.getMaxAnisotropy();
-    const groundGeo = new THREE.PlaneGeometry(360, 360);
+    groundTex.anisotropy = maxAniso;
+    const groundGeo = new THREE.PlaneGeometry(220, 220, 64, 64);
     groundGeo.rotateX(-Math.PI / 2);
     const groundMat = new THREE.MeshStandardMaterial({
       color: '#ffffff',
@@ -559,11 +337,7 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
     groundMesh.receiveShadow = true;
     scene.add(groundMesh);
 
-    const gridHelper = new THREE.GridHelper(160, 80, '#cbd5e1', '#e2e8f0');
-    gridHelper.position.y = 0.006;
-    scene.add(gridHelper);
-
-    // Scene Layer Groups
+    const gridGroup = new THREE.Group();
     const siteGroup = new THREE.Group();
     const bgGroup = new THREE.Group();
     const cadGroup = new THREE.Group();
@@ -571,9 +345,8 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
     const obstaclesGroup = new THREE.Group();
     const vehicleRoot = new THREE.Group();
 
-    scene.add(siteGroup, bgGroup, cadGroup, sweptGroup, obstaclesGroup, vehicleRoot);
+    scene.add(gridGroup, siteGroup, bgGroup, cadGroup, sweptGroup, obstaclesGroup, vehicleRoot);
 
-    // Coalesced on-demand renderer + software-WebGL afterDraw pacing
     let frameId = 0;
     let renderBusy = false;
     let renderDirty = false;
@@ -584,20 +357,21 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
       if (gl && typeof gl.fenceSync === 'function') {
         const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
         gl.flush();
+        const startTime = performance.now();
         const poll = () => {
           if (disposed) {
             if (sync) gl.deleteSync(sync);
             return;
           }
           const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
-          if (state === gl.UNSIGNALED) {
-            frameId = window.setTimeout(poll, 5);
+          if (state === gl.UNSIGNALED && performance.now() - startTime < 350) {
+            frameId = window.setTimeout(poll, 16);
           } else {
             if (sync) gl.deleteSync(sync);
-            frameId = window.setTimeout(cb, 80);
+            frameId = window.setTimeout(cb, 50);
           }
         };
-        frameId = window.setTimeout(poll, 5);
+        frameId = window.setTimeout(poll, 16);
       } else {
         frameId = window.setTimeout(cb, 80);
       }
@@ -614,52 +388,51 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
         if (disposed) return;
         renderDirty = false;
 
-        // Apply smooth camera preset transition or chase/driver follow if active
         const ctxState = sceneCtxRef.current;
         if (ctxState) {
-          const { simulation: sim, currentFrameIndex: fIdx } = propsRef.current;
+          const {
+            simulation: sim,
+            currentFrameIndex: fIdx,
+            terrainSlope: slopeCfg,
+          } = propsRef.current;
           const activeFrame = sim.frames[Math.max(0, Math.min(sim.frames.length - 1, fIdx))];
           const preset = ctxState.activePreset;
 
           if (preset === 'chase' && activeFrame) {
             const tx = activeFrame.tractorRearAxle.x * MM_TO_M;
             const tz = activeFrame.tractorRearAxle.y * MM_TO_M;
+            const ty =
+              getTerrainElevationMm(
+                activeFrame.tractorRearAxle.x,
+                activeFrame.tractorRearAxle.y,
+                slopeCfg
+              ) * MM_TO_M;
             const ang = activeFrame.tractorAngle;
-            _targetCamPos.set(
-              tx - Math.cos(ang) * 14,
-              7.5,
-              tz - Math.sin(ang) * 14
-            );
-            _targetLookAt.set(
-              tx + Math.cos(ang) * 5,
-              1.6,
-              tz + Math.sin(ang) * 5
-            );
+            _targetCamPos.set(tx - Math.cos(ang) * 14, ty + 7.5, tz - Math.sin(ang) * 14);
+            _targetLookAt.set(tx + Math.cos(ang) * 5, ty + 1.8, tz + Math.sin(ang) * 5);
             camera.position.lerp(_targetCamPos, isSoftwareGl ? 1 : 0.25);
             controls.target.lerp(_targetLookAt, isSoftwareGl ? 1 : 0.25);
           } else if (preset === 'driver' && activeFrame) {
             const fx = activeFrame.tractorFrontAxle.x * MM_TO_M;
             const fz = activeFrame.tractorFrontAxle.y * MM_TO_M;
+            const fy =
+              getTerrainElevationMm(
+                activeFrame.tractorFrontAxle.x,
+                activeFrame.tractorFrontAxle.y,
+                slopeCfg
+              ) * MM_TO_M;
             const ang = activeFrame.tractorAngle;
-            _targetCamPos.set(
-              fx + Math.cos(ang) * 0.4,
-              2.85,
-              fz + Math.sin(ang) * 0.4
-            );
-            _targetLookAt.set(
-              fx + Math.cos(ang) * 18,
-              1.4,
-              fz + Math.sin(ang) * 18
-            );
+            _targetCamPos.set(fx + Math.cos(ang) * 0.4, fy + 2.85, fz + Math.sin(ang) * 0.4);
+            _targetLookAt.set(fx + Math.cos(ang) * 18, fy + 1.4, fz + Math.sin(ang) * 18);
             camera.position.copy(_targetCamPos);
             controls.target.copy(_targetLookAt);
           } else if (ctxState.camTransitionActive) {
             if (preset === 'top') {
-              _targetCamPos.set(6, 52, 8);
-              _targetLookAt.set(6, 0, 7);
+              _targetCamPos.set(10, 52, 8);
+              _targetLookAt.set(10, 0, 7);
             } else {
-              _targetCamPos.set(-20, 30, 40);
-              _targetLookAt.set(0, 0, 4);
+              _targetCamPos.set(-8, 22, 30);
+              _targetLookAt.set(10, 0, 7);
             }
             camera.position.lerp(_targetCamPos, isSoftwareGl ? 1 : 0.22);
             controls.target.lerp(_targetLookAt, isSoftwareGl ? 1 : 0.22);
@@ -686,8 +459,12 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
     const onControlStart = () => {
       if (sceneCtxRef.current) {
         sceneCtxRef.current.camTransitionActive = false;
-        if (sceneCtxRef.current.activePreset === 'chase' || sceneCtxRef.current.activePreset === 'driver') {
+        if (
+          sceneCtxRef.current.activePreset === 'chase' ||
+          sceneCtxRef.current.activePreset === 'driver'
+        ) {
           sceneCtxRef.current.activePreset = 'orbit';
+          skipNextPresetTransitionRef.current = true;
           onChangeCameraPreset('orbit');
         }
       }
@@ -695,7 +472,17 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
     controls.addEventListener('start', onControlStart);
     controls.addEventListener('change', requestRender);
 
-    const rig = buildVehicleRig(propsRef.current.specs);
+    const rig = buildPhotorealisticVehicleRig(
+      propsRef.current.specs,
+      propsRef.current.cargo,
+      maxAniso
+    );
+    applyCraneRigPose3D(
+      rig.craneHandles,
+      propsRef.current.craneLift,
+      propsRef.current.cargo,
+      propsRef.current.specs
+    );
     vehicleRoot.add(rig.tractorGroup, rig.trailerGroup);
 
     sceneCtxRef.current = {
@@ -705,11 +492,16 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
       controls,
       isSoftwareGl,
       requestRender,
+      groundGeo,
+      gridGroup,
       vehicleRoot,
       tractorGroup: rig.tractorGroup,
       trailerGroup: rig.trailerGroup,
       frontSteerPivots: rig.frontWheelSteerPivots,
       spinWheels: rig.spinWheels,
+      reverseLightMat: rig.reverseLightMat,
+      craneHandles: rig.craneHandles,
+      rigTextures: rig.textures,
       siteGroup,
       bgGroup,
       cadGroup,
@@ -732,6 +524,8 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
         renderer.setSize(w, h);
+        controls.update();
+        renderer.render(scene, camera);
         requestRender();
       }
     });
@@ -751,12 +545,16 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
       groundTex.dispose();
       groundGeo.dispose();
       groundMat.dispose();
+      disposeGroupContents(gridGroup);
       disposeGroupContents(siteGroup);
       disposeGroupContents(bgGroup);
       disposeGroupContents(cadGroup);
       disposeGroupContents(sweptGroup);
       disposeGroupContents(obstaclesGroup);
       disposeGroupContents(vehicleRoot);
+      if (sceneCtxRef.current) {
+        sceneCtxRef.current.rigTextures.forEach((t) => t.dispose());
+      }
       renderer.dispose();
       if (canvasEl.parentNode === container) {
         container.removeChild(canvasEl);
@@ -765,39 +563,193 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
     };
   }, []);
 
+  // Deform 3D Terrain Ground Mesh & Engineering Grid whenever terrainSlope changes
+  useEffect(() => {
+    const ctx = sceneCtxRef.current;
+    if (!ctx) return;
+    deformPlaneToTerrain(ctx.groundGeo, 0, 0, 0, terrainSlope, 0);
+
+    // Rebuild draped engineering grid lines over the terrain
+    disposeGroupContents(ctx.gridGroup);
+    const gridMat = new THREE.LineBasicMaterial({
+      color: terrainSlope.enabled ? '#94a3b8' : '#cbd5e1',
+      transparent: true,
+      opacity: 0.45,
+    });
+    const extent = 60;
+    const step = 4;
+    const sampleStep = 4;
+
+    for (let z = -extent; z <= extent; z += step) {
+      const pts: THREE.Vector3[] = [];
+      for (let x = -extent; x <= extent; x += sampleStep) {
+        const y = getTerrainElevationMm(x * 1000, z * 1000, terrainSlope) * MM_TO_M + 0.01;
+        pts.push(new THREE.Vector3(x, y, z));
+      }
+      ctx.gridGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), gridMat));
+    }
+    for (let x = -extent; x <= extent; x += step) {
+      const pts: THREE.Vector3[] = [];
+      for (let z = -extent; z <= extent; z += sampleStep) {
+        const y = getTerrainElevationMm(x * 1000, z * 1000, terrainSlope) * MM_TO_M + 0.01;
+        pts.push(new THREE.Vector3(x, y, z));
+      }
+      ctx.gridGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), gridMat));
+    }
+    ctx.requestRender();
+  }, [terrainSlope]);
+
   // Sync camera preset changes
   useEffect(() => {
     const ctx = sceneCtxRef.current;
     if (!ctx) return;
     ctx.activePreset = cameraPreset;
-    if (cameraPreset === 'top' || cameraPreset === 'orbit') {
+    if (skipNextPresetTransitionRef.current) {
+      skipNextPresetTransitionRef.current = false;
+      ctx.camTransitionActive = false;
+    } else if (cameraPreset === 'top' || cameraPreset === 'orbit') {
       ctx.camTransitionActive = true;
     }
     ctx.requestRender();
   }, [cameraPreset]);
 
-  // Rebuild Vehicle Rig when specs change
+  // Sync Orbit vs Pan mouse mapping
+  useEffect(() => {
+    const ctx = sceneCtxRef.current;
+    if (!ctx) return;
+    if (navMode === 'pan') {
+      ctx.controls.mouseButtons = {
+        LEFT: THREE.MOUSE.PAN,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.ROTATE,
+      };
+    } else {
+      ctx.controls.mouseButtons = {
+        LEFT: THREE.MOUSE.ROTATE,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.PAN,
+      };
+    }
+    ctx.controls.update();
+  }, [navMode]);
+
+  const zoomCameraBy = useCallback(
+    (factor: number) => {
+      const ctx = sceneCtxRef.current;
+      if (!ctx) return;
+      ctx.camTransitionActive = false;
+      if (ctx.activePreset === 'chase' || ctx.activePreset === 'driver') {
+        ctx.activePreset = 'orbit';
+        skipNextPresetTransitionRef.current = true;
+        onChangeCameraPreset('orbit');
+      }
+      const offset = ctx.camera.position.clone().sub(ctx.controls.target);
+      const nextLen = THREE.MathUtils.clamp(
+        offset.length() * factor,
+        ctx.controls.minDistance,
+        ctx.controls.maxDistance
+      );
+      offset.setLength(nextLen);
+      ctx.camera.position.copy(ctx.controls.target).add(offset);
+      ctx.controls.update();
+      ctx.requestRender();
+    },
+    [onChangeCameraPreset]
+  );
+
+  const fitCameraToScene = useCallback(() => {
+    const ctx = sceneCtxRef.current;
+    if (!ctx) return;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+
+    for (const pt of propsRef.current.simulation.smoothPath) {
+      const x = pt.x * MM_TO_M;
+      const z = pt.y * MM_TO_M;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    for (const obs of propsRef.current.obstacles) {
+      if (obs.center) {
+        const x = obs.center.x * MM_TO_M;
+        const z = obs.center.y * MM_TO_M;
+        minX = Math.min(minX, x - 2);
+        maxX = Math.max(maxX, x + 2);
+        minZ = Math.min(minZ, z - 2);
+        maxZ = Math.max(maxZ, z + 2);
+      }
+    }
+    if (!Number.isFinite(minX)) {
+      minX = -20;
+      maxX = 28;
+      minZ = -8;
+      maxZ = 22;
+    }
+    const cx = (minX + maxX) / 2;
+    const cz = (minZ + maxZ) / 2;
+    const cy = getTerrainElevationMm(cx * 1000, cz * 1000, propsRef.current.terrainSlope) * MM_TO_M;
+    const span = Math.max(18, maxX - minX, maxZ - minZ);
+
+    ctx.camTransitionActive = false;
+    ctx.activePreset = 'orbit';
+    skipNextPresetTransitionRef.current = true;
+    onChangeCameraPreset('orbit');
+    ctx.controls.target.set(cx, cy + 1.5, cz);
+    ctx.camera.position.set(cx - span * 0.48, cy + span * 0.62, cz + span * 0.72);
+    ctx.controls.update();
+    ctx.requestRender();
+  }, [onChangeCameraPreset]);
+
+  // Rebuild Photorealistic Vehicle + BESS Cargo Rig when specs or cargo geometry change
   useEffect(() => {
     const ctx = sceneCtxRef.current;
     if (!ctx) return;
     disposeGroupContents(ctx.vehicleRoot);
-    const rig = buildVehicleRig(specs);
+    ctx.rigTextures.forEach((t) => t.dispose());
+    const rig = buildPhotorealisticVehicleRig(
+      specs,
+      cargo,
+      ctx.renderer.capabilities.getMaxAnisotropy()
+    );
     ctx.tractorGroup = rig.tractorGroup;
     ctx.trailerGroup = rig.trailerGroup;
     ctx.frontSteerPivots = rig.frontWheelSteerPivots;
     ctx.spinWheels = rig.spinWheels;
+    ctx.reverseLightMat = rig.reverseLightMat;
+    ctx.craneHandles = rig.craneHandles;
+    ctx.rigTextures = rig.textures;
     ctx.vehicleRoot.add(rig.tractorGroup, rig.trailerGroup);
+    applyCraneRigPose3D(rig.craneHandles, propsRef.current.craneLift, cargo, specs);
     ctx.requestRender();
-  }, [specs]);
+  }, [
+    specs,
+    cargo.enabled,
+    cargo.kind,
+    cargo.lengthMm,
+    cargo.widthMm,
+    cargo.heightMm,
+    cargo.weightTon,
+  ]);
 
-  // Rebuild Demo Site Plan 3D Geometry when layers.demoSitePlan changes
+  // Live update Crane Outriggers, Turret Slew, Boom Length/Angle, Hook Drop
+  useEffect(() => {
+    const ctx = sceneCtxRef.current;
+    if (!ctx || !ctx.craneHandles) return;
+    applyCraneRigPose3D(ctx.craneHandles, craneLift, cargo, specs);
+    ctx.requestRender();
+  }, [craneLift, cargo, specs]);
+
+  // Rebuild Demo Site Plan 3D Geometry draped onto Terrain Slope
   useEffect(() => {
     const ctx = sceneCtxRef.current;
     if (!ctx) return;
     disposeGroupContents(ctx.siteGroup);
 
     if (layers.demoSitePlan) {
-      // Road asphalt polygons
       const roadMat = new THREE.MeshStandardMaterial({
         color: '#64748b',
         roughness: 0.88,
@@ -807,21 +759,22 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
         polygonOffsetUnits: -1,
       });
 
-      const mainRoadGeo = new THREE.PlaneGeometry(58, 9);
+      const mainRoadGeo = new THREE.PlaneGeometry(61.5, 9, 28, 6);
       mainRoadGeo.rotateX(-Math.PI / 2);
+      deformPlaneToTerrain(mainRoadGeo, 4.75, 0, 0, terrainSlope, 0.016);
       const mainRoad = new THREE.Mesh(mainRoadGeo, roadMat);
-      mainRoad.position.set(3, 0.015, 0);
+      mainRoad.position.set(4.75, 0, 0);
       mainRoad.receiveShadow = true;
       ctx.siteGroup.add(mainRoad);
 
-      const gateRoadGeo = new THREE.PlaneGeometry(9, 19);
+      const gateRoadGeo = new THREE.PlaneGeometry(9, 19, 6, 12);
       gateRoadGeo.rotateX(-Math.PI / 2);
+      deformPlaneToTerrain(gateRoadGeo, 15, 13.5, 0, terrainSlope, 0.018);
       const gateRoad = new THREE.Mesh(gateRoadGeo, roadMat);
-      gateRoad.position.set(15, 0.016, 13.5);
+      gateRoad.position.set(15, 0, 13.5);
       gateRoad.receiveShadow = true;
       ctx.siteGroup.add(gateRoad);
 
-      // Raised concrete curbs along DEMO_ROAD_POLYLINES
       const curbMat = new THREE.MeshStandardMaterial({
         color: '#cbd5e1',
         roughness: 0.72,
@@ -835,64 +788,79 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
           const dz = (b.y - a.y) * MM_TO_M;
           const len = Math.hypot(dx, dz);
           if (len < 0.05) continue;
+          const mx = (a.x + b.x) / 2;
+          const my = (a.y + b.y) / 2;
+          const ya = getTerrainElevationMm(a.x, a.y, terrainSlope) * MM_TO_M;
+          const yb = getTerrainElevationMm(b.x, b.y, terrainSlope) * MM_TO_M;
+          const pitch = Math.atan2(yb - ya, len);
           const curbGeo = new THREE.BoxGeometry(len, 0.16, 0.24);
           const curb = new THREE.Mesh(curbGeo, curbMat);
-          curb.position.set(((a.x + b.x) / 2) * MM_TO_M, 0.08, ((a.y + b.y) / 2) * MM_TO_M);
+          curb.rotation.order = 'YZX';
+          curb.position.set(mx * MM_TO_M, (ya + yb) / 2 + 0.08, my * MM_TO_M);
           curb.rotation.y = -Math.atan2(dz, dx);
+          curb.rotation.z = pitch;
           curb.castShadow = true;
           curb.receiveShadow = true;
           ctx.siteGroup.add(curb);
         }
       }
 
-      // 3D Gate Pillars
       const pillarMat = new THREE.MeshStandardMaterial({
         color: '#475569',
         roughness: 0.6,
         metalness: 0.2,
       });
+      const capMat = new THREE.MeshStandardMaterial({ color: '#eab308', roughness: 0.4 });
       for (const p of DEMO_GATE_PILLARS) {
         const w = p.w * MM_TO_M;
         const d = p.h * MM_TO_M;
         const h = 2.4;
-        const pGeo = new THREE.BoxGeometry(w, h, d);
-        const mesh = new THREE.Mesh(pGeo, pillarMat);
-        mesh.position.set(p.x * MM_TO_M + w / 2, h / 2, p.y * MM_TO_M + d / 2);
+        const px = p.x * MM_TO_M + w / 2;
+        const pz = p.y * MM_TO_M + d / 2;
+        const py = getTerrainElevationMm(px * 1000, pz * 1000, terrainSlope) * MM_TO_M;
+        const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), pillarMat);
+        mesh.position.set(px, py + h / 2, pz);
         mesh.castShadow = true;
         mesh.receiveShadow = true;
         ctx.siteGroup.add(mesh);
 
-        // Beacon cap on pillar
-        const capGeo = new THREE.BoxGeometry(w + 0.14, 0.14, d + 0.14);
-        const capMat = new THREE.MeshStandardMaterial({ color: '#eab308', roughness: 0.4 });
-        const cap = new THREE.Mesh(capGeo, capMat);
-        cap.position.set(p.x * MM_TO_M + w / 2, h + 0.07, p.y * MM_TO_M + d / 2);
+        const cap = new THREE.Mesh(new THREE.BoxGeometry(w + 0.14, 0.14, d + 0.14), capMat);
+        cap.position.set(px, py + h + 0.07, pz);
         ctx.siteGroup.add(cap);
       }
     }
 
     ctx.requestRender();
-  }, [layers.demoSitePlan]);
+  }, [layers.demoSitePlan, terrainSlope]);
 
-  // Project uploaded PDF / Drone Background Image onto 3D ground
+  // Project uploaded PDF / Drone Background Image draped onto 3D Terrain
   useEffect(() => {
     const ctx = sceneCtxRef.current;
     if (!ctx) return;
+    let cancelled = false;
     disposeGroupContents(ctx.bgGroup);
 
     if (bgImage) {
       const loader = new THREE.TextureLoader();
       loader.load(bgImage.dataUrl, (tex) => {
-        if (!sceneCtxRef.current) {
+        if (cancelled || !sceneCtxRef.current) {
           tex.dispose();
           return;
         }
+        disposeGroupContents(ctx.bgGroup);
         tex.colorSpace = THREE.SRGBColorSpace;
         tex.anisotropy = ctx.renderer.capabilities.getMaxAnisotropy();
         const wM = bgImage.naturalWidth * bgImage.mmPerPixel * MM_TO_M;
         const hM = bgImage.naturalHeight * bgImage.mmPerPixel * MM_TO_M;
-        const geo = new THREE.PlaneGeometry(wM, hM);
+        const geo = new THREE.PlaneGeometry(wM, hM, 24, 24);
         geo.rotateX(-Math.PI / 2);
+        const rot = bgImage.rotationRad ?? 0;
+        const cos = Math.cos(rot);
+        const sin = Math.sin(rot);
+        const cx = bgImage.offsetX * MM_TO_M + (wM / 2) * cos - (hM / 2) * sin;
+        const cz = bgImage.offsetY * MM_TO_M + (wM / 2) * sin + (hM / 2) * cos;
+        deformPlaneToTerrain(geo, cx, cz, -rot, terrainSlope, 0.014);
+
         const mat = new THREE.MeshStandardMaterial({
           color: 0xffffff,
           map: tex,
@@ -905,14 +873,7 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
           polygonOffsetUnits: -1,
         });
         const plane = new THREE.Mesh(geo, mat);
-        const rot = bgImage.rotationRad ?? 0;
-        const cos = Math.cos(rot);
-        const sin = Math.sin(rot);
-        plane.position.set(
-          bgImage.offsetX * MM_TO_M + (wM / 2) * cos - (hM / 2) * sin,
-          0.012,
-          bgImage.offsetY * MM_TO_M + (wM / 2) * sin + (hM / 2) * cos
-        );
+        plane.position.set(cx, 0, cz);
         plane.rotation.y = -rot;
         plane.receiveShadow = true;
         ctx.bgGroup.add(plane);
@@ -921,9 +882,12 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
     } else {
       ctx.requestRender();
     }
-  }, [bgImage]);
+    return () => {
+      cancelled = true;
+    };
+  }, [bgImage, terrainSlope]);
 
-  // Render Imported DXF CAD Entities on 3D ground
+  // Render Imported DXF CAD Entities draped onto 3D Terrain
   useEffect(() => {
     const ctx = sceneCtxRef.current;
     if (!ctx) return;
@@ -941,7 +905,8 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
             const sy = p.y * scaleMultiplier;
             const wx = sx * cos - sy * sin + offsetX;
             const wy = sx * sin + sy * cos + offsetY;
-            return new THREE.Vector3(wx * MM_TO_M, 0.032, wy * MM_TO_M);
+            const elevM = getTerrainElevationMm(wx, wy, terrainSlope) * MM_TO_M;
+            return new THREE.Vector3(wx * MM_TO_M, elevM + 0.032, wy * MM_TO_M);
           });
           if (ent.closed) pts.push(pts[0].clone());
           const geo = new THREE.BufferGeometry().setFromPoints(pts);
@@ -951,28 +916,29 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
       }
     }
     ctx.requestRender();
-  }, [cadDrawing, layers.cadOverlay]);
+  }, [cadDrawing, layers.cadOverlay, terrainSlope]);
 
-  // Rebuild 3D Swept Path Envelope & Tire Tracks when simulation or layers change
+  // Rebuild 3D Swept Path Envelope & Tire Tracks draped onto Terrain Slope
   useEffect(() => {
     const ctx = sceneCtxRef.current;
     if (!ctx) return;
     disposeGroupContents(ctx.sweptGroup);
 
     if (layers.outerBody && simulation.outerEnvelopeLeft.length > 1) {
-      const leftPts = simulation.outerEnvelopeLeft.map(
-        (p) => new THREE.Vector3(p.x * MM_TO_M, 0.045, p.y * MM_TO_M)
-      );
-      const rightPts = simulation.outerEnvelopeRight.map(
-        (p) => new THREE.Vector3(p.x * MM_TO_M, 0.045, p.y * MM_TO_M)
-      );
+      const leftPts = simulation.outerEnvelopeLeft.map((p) => {
+        const y = getTerrainElevationMm(p.x, p.y, terrainSlope) * MM_TO_M + 0.048;
+        return new THREE.Vector3(p.x * MM_TO_M, y, p.y * MM_TO_M);
+      });
+      const rightPts = simulation.outerEnvelopeRight.map((p) => {
+        const y = getTerrainElevationMm(p.x, p.y, terrainSlope) * MM_TO_M + 0.048;
+        return new THREE.Vector3(p.x * MM_TO_M, y, p.y * MM_TO_M);
+      });
       const envMat = new THREE.LineBasicMaterial({ color: '#dc2626' });
       ctx.sweptGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(leftPts), envMat));
       ctx.sweptGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(rightPts), envMat));
     }
 
     if (layers.sweptArea && simulation.frames.length > 1) {
-      // Build a smooth ground swept ribbon mesh from outerEnvelopeLeft & outerEnvelopeRight
       const n = Math.min(simulation.outerEnvelopeLeft.length, simulation.outerEnvelopeRight.length);
       if (n >= 2) {
         const vertices: number[] = [];
@@ -980,8 +946,10 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
         for (let i = 0; i < n; i++) {
           const l = simulation.outerEnvelopeLeft[i];
           const r = simulation.outerEnvelopeRight[i];
-          vertices.push(l.x * MM_TO_M, 0.022, l.y * MM_TO_M);
-          vertices.push(r.x * MM_TO_M, 0.022, r.y * MM_TO_M);
+          const ly = getTerrainElevationMm(l.x, l.y, terrainSlope) * MM_TO_M + 0.024;
+          const ry = getTerrainElevationMm(r.x, r.y, terrainSlope) * MM_TO_M + 0.024;
+          vertices.push(l.x * MM_TO_M, ly, l.y * MM_TO_M);
+          vertices.push(r.x * MM_TO_M, ry, r.y * MM_TO_M);
           if (i < n - 1) {
             const b = i * 2;
             indices.push(b, b + 1, b + 2, b + 1, b + 3, b + 2);
@@ -1018,7 +986,10 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
           : [simulation.tractorRearLeftTireTrack, simulation.tractorRearRightTireTrack]),
       ];
       for (const tr of tracks) {
-        const pts = tr.map((p) => new THREE.Vector3(p.x * MM_TO_M, 0.04, p.y * MM_TO_M));
+        const pts = tr.map((p) => {
+          const y = getTerrainElevationMm(p.x, p.y, terrainSlope) * MM_TO_M + 0.042;
+          return new THREE.Vector3(p.x * MM_TO_M, y, p.y * MM_TO_M);
+        });
         const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), tireMat);
         line.computeLineDistances();
         ctx.sweptGroup.add(line);
@@ -1026,17 +997,18 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
     }
 
     if (layers.waypoints && simulation.smoothPath.length > 1) {
-      const pathPts = simulation.smoothPath.map(
-        (p) => new THREE.Vector3(p.x * MM_TO_M, 0.05, p.y * MM_TO_M)
-      );
+      const pathPts = simulation.smoothPath.map((p) => {
+        const y = getTerrainElevationMm(p.x, p.y, terrainSlope) * MM_TO_M + 0.052;
+        return new THREE.Vector3(p.x * MM_TO_M, y, p.y * MM_TO_M);
+      });
       const pathMat = new THREE.LineBasicMaterial({ color: '#059669' });
       ctx.sweptGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pathPts), pathMat));
     }
 
     ctx.requestRender();
-  }, [simulation, layers.outerBody, layers.sweptArea, layers.tireTracks, layers.waypoints]);
+  }, [simulation, layers.outerBody, layers.sweptArea, layers.tireTracks, layers.waypoints, terrainSlope]);
 
-  // Rebuild 3D Site Obstacles (Walls, Buildings, Trees, Poles)
+  // Rebuild 3D Site Obstacles grounded cleanly onto Terrain Slope
   useEffect(() => {
     const ctx = sceneCtxRef.current;
     if (!ctx) return;
@@ -1047,19 +1019,11 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
 
       for (const obs of obstacles) {
         const isHit = hitSet.has(obs.id);
-        const hM = Math.max(0.5, obs.heightMm * MM_TO_M);
+        const bStyle = obs.barrierStyle ?? (obs.heightMm <= 350 ? 'curb' : 'wall');
+        const hM = Math.max(bStyle === 'curb' ? 0.14 : 0.4, obs.heightMm * MM_TO_M);
 
         if (obs.kind === 'wall' && obs.points && obs.points.length >= 2) {
-          const wallMat = new THREE.MeshStandardMaterial({
-            color: isHit ? '#dc2626' : '#94a3b8',
-            roughness: 0.78,
-            metalness: 0.1,
-          });
-          const capMat = new THREE.MeshStandardMaterial({
-            color: isHit ? '#991b1b' : '#475569',
-            roughness: 0.65,
-          });
-          const tM = Math.max(0.15, (obs.thicknessMm ?? 250) * MM_TO_M);
+          const tM = Math.max(0.12, (obs.thicknessMm ?? 220) * MM_TO_M);
           for (let i = 0; i < obs.points.length - 1; i++) {
             const a = obs.points[i];
             const b = obs.points[i + 1];
@@ -1068,27 +1032,111 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
             const len = Math.hypot(dx, dz);
             if (len < 0.05) continue;
 
+            const ya = getTerrainElevationMm(a.x, a.y, terrainSlope) * MM_TO_M;
+            const yb = getTerrainElevationMm(b.x, b.y, terrainSlope) * MM_TO_M;
             const wallGroup = new THREE.Group();
-            wallGroup.position.set(((a.x + b.x) / 2) * MM_TO_M, 0, ((a.y + b.y) / 2) * MM_TO_M);
+            wallGroup.rotation.order = 'YZX';
+            wallGroup.position.set(
+              ((a.x + b.x) / 2) * MM_TO_M,
+              (ya + yb) / 2,
+              ((a.y + b.y) / 2) * MM_TO_M
+            );
             wallGroup.rotation.y = -Math.atan2(dz, dx);
+            wallGroup.rotation.z = Math.atan2(yb - ya, len);
 
-            const body = new THREE.Mesh(new THREE.BoxGeometry(len, hM, tM), wallMat);
-            body.position.y = hM / 2;
-            body.castShadow = true;
-            body.receiveShadow = true;
-            wallGroup.add(body);
+            if (bStyle === 'curb') {
+              const curbMat = new THREE.MeshStandardMaterial({
+                color: isHit ? '#dc2626' : '#cbd5e1',
+                roughness: 0.85,
+                metalness: 0.05,
+              });
+              const edgeMat = new THREE.MeshStandardMaterial({
+                color: isHit ? '#991b1b' : '#94a3b8',
+                roughness: 0.78,
+              });
+              const base = new THREE.Mesh(new THREE.BoxGeometry(len, hM * 0.75, tM), curbMat);
+              base.position.y = (hM * 0.75) / 2;
+              base.castShadow = true;
+              base.receiveShadow = true;
+              wallGroup.add(base);
 
-            const coping = new THREE.Mesh(new THREE.BoxGeometry(len + 0.04, 0.12, tM + 0.08), capMat);
-            coping.position.y = hM + 0.06;
-            wallGroup.add(coping);
+              const topBevel = new THREE.Mesh(
+                new THREE.BoxGeometry(len, hM * 0.28, tM * 0.82),
+                edgeMat
+              );
+              topBevel.position.y = hM * 0.86;
+              wallGroup.add(topBevel);
+            } else if (bStyle === 'guardrail') {
+              const railMat = new THREE.MeshStandardMaterial({
+                color: isHit ? '#ef4444' : '#f8fafc',
+                roughness: 0.32,
+                metalness: 0.45,
+              });
+              const postMat = new THREE.MeshStandardMaterial({
+                color: isHit ? '#991b1b' : '#64748b',
+                roughness: 0.45,
+                metalness: 0.65,
+              });
+              const reflectorMat = new THREE.MeshStandardMaterial({
+                color: '#f59e0b',
+                emissive: '#f59e0b',
+                emissiveIntensity: 0.45,
+              });
+
+              const beamUpper = new THREE.Mesh(
+                new THREE.BoxGeometry(len, 0.28, Math.max(0.08, tM * 0.5)),
+                railMat
+              );
+              beamUpper.position.y = Math.max(0.55, hM - 0.16);
+              beamUpper.castShadow = true;
+              wallGroup.add(beamUpper);
+
+              const postCount = Math.max(2, Math.floor(len / 2.0) + 1);
+              for (let p = 0; p < postCount; p++) {
+                const px = -len / 2 + (p / Math.max(1, postCount - 1)) * len;
+                const post = new THREE.Mesh(
+                  new THREE.CylinderGeometry(0.055, 0.055, hM, 8),
+                  postMat
+                );
+                post.position.set(px, hM / 2, 0);
+                post.castShadow = true;
+                wallGroup.add(post);
+
+                if (p % 2 === 0) {
+                  const refl = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.1, 0.14), reflectorMat);
+                  refl.position.set(px, hM + 0.04, 0);
+                  wallGroup.add(refl);
+                }
+              }
+            } else {
+              const wallMat = new THREE.MeshStandardMaterial({
+                color: isHit ? '#dc2626' : '#94a3b8',
+                roughness: 0.78,
+                metalness: 0.1,
+              });
+              const capMat = new THREE.MeshStandardMaterial({
+                color: isHit ? '#991b1b' : '#475569',
+                roughness: 0.65,
+              });
+              const body = new THREE.Mesh(new THREE.BoxGeometry(len, hM, tM), wallMat);
+              body.position.y = hM / 2;
+              body.castShadow = true;
+              body.receiveShadow = true;
+              wallGroup.add(body);
+
+              const coping = new THREE.Mesh(new THREE.BoxGeometry(len + 0.04, 0.12, tM + 0.08), capMat);
+              coping.position.y = hM + 0.06;
+              wallGroup.add(coping);
+            }
 
             ctx.obstaclesGroup.add(wallGroup);
           }
         } else if (obs.kind === 'building' && obs.center) {
           const wM = (obs.widthMm ?? 3000) * MM_TO_M;
           const dM = (obs.depthMm ?? 3000) * MM_TO_M;
+          const elevM = getTerrainElevationMm(obs.center.x, obs.center.y, terrainSlope) * MM_TO_M;
           const bGroup = new THREE.Group();
-          bGroup.position.set(obs.center.x * MM_TO_M, 0, obs.center.y * MM_TO_M);
+          bGroup.position.set(obs.center.x * MM_TO_M, elevM, obs.center.y * MM_TO_M);
           bGroup.rotation.y = -(obs.angleRad ?? 0);
 
           const bodyMat = new THREE.MeshStandardMaterial({
@@ -1118,7 +1166,6 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
           roof.castShadow = true;
           bGroup.add(roof);
 
-          // Window band detail
           const winBand = new THREE.Mesh(new THREE.BoxGeometry(wM + 0.04, hM * 0.28, dM * 0.72), winMat);
           winBand.position.y = hM * 0.62;
           bGroup.add(winBand);
@@ -1126,8 +1173,9 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
           ctx.obstaclesGroup.add(bGroup);
         } else if (obs.kind === 'tree' && obs.center) {
           const rM = Math.max(0.5, (obs.radiusMm ?? 1200) * MM_TO_M);
+          const elevM = getTerrainElevationMm(obs.center.x, obs.center.y, terrainSlope) * MM_TO_M;
           const tGroup = new THREE.Group();
-          tGroup.position.set(obs.center.x * MM_TO_M, 0, obs.center.y * MM_TO_M);
+          tGroup.position.set(obs.center.x * MM_TO_M, elevM, obs.center.y * MM_TO_M);
 
           const trunkMat = new THREE.MeshStandardMaterial({ color: '#78350f', roughness: 0.9 });
           const leafMat = new THREE.MeshStandardMaterial({
@@ -1158,8 +1206,9 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
           ctx.obstaclesGroup.add(tGroup);
         } else if (obs.kind === 'pole' && obs.center) {
           const rM = Math.max(0.12, (obs.radiusMm ?? 250) * MM_TO_M);
+          const elevM = getTerrainElevationMm(obs.center.x, obs.center.y, terrainSlope) * MM_TO_M;
           const pGroup = new THREE.Group();
-          pGroup.position.set(obs.center.x * MM_TO_M, 0, obs.center.y * MM_TO_M);
+          pGroup.position.set(obs.center.x * MM_TO_M, elevM, obs.center.y * MM_TO_M);
 
           const poleMat = new THREE.MeshStandardMaterial({
             color: isHit ? '#dc2626' : '#f59e0b',
@@ -1182,38 +1231,51 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
       }
     }
     ctx.requestRender();
-  }, [obstacles, collisions, layers.obstacles]);
+  }, [obstacles, collisions, layers.obstacles, terrainSlope]);
 
-  // Update 3D Vehicle Pose when currentFrameIndex or simulation changes
+  // Update 3D Vehicle Pose (with realistic Terrain Pitch & Roll on inclined ramps!)
   useEffect(() => {
     const ctx = sceneCtxRef.current;
     if (!ctx) return;
 
-    const frame =
-      simulation.frames[Math.max(0, Math.min(simulation.frames.length - 1, currentFrameIndex))];
+    const safeIdx = Math.max(0, Math.min(simulation.frames.length - 1, currentFrameIndex));
+    const frame = simulation.frames[safeIdx];
     if (frame) {
-      ctx.tractorGroup.visible = true;
-      ctx.tractorGroup.position.set(
-        frame.tractorRearAxle.x * MM_TO_M,
-        0,
-        frame.tractorRearAxle.y * MM_TO_M
-      );
-      ctx.tractorGroup.rotation.y = -frame.tractorAngle;
+      const txMm = frame.tractorRearAxle.x;
+      const tyMm = frame.tractorRearAxle.y;
+      const tElevM = getTerrainElevationMm(txMm, tyMm, terrainSlope) * MM_TO_M;
+      const tTilt = getTerrainPitchRollRad(txMm, tyMm, frame.tractorAngle, terrainSlope);
 
-      // Steer front wheels and spin all wheels by distance traveled
+      ctx.tractorGroup.visible = true;
+      ctx.tractorGroup.rotation.order = 'YZX';
+      ctx.tractorGroup.position.set(txMm * MM_TO_M, tElevM, tyMm * MM_TO_M);
+      ctx.tractorGroup.rotation.set(tTilt.rollRad, -frame.tractorAngle, tTilt.pitchRad);
+
       const steerRad = (-frame.steeringAngleDeg * Math.PI) / 180;
       for (const pivot of ctx.frontSteerPivots) {
         pivot.rotation.y = steerRad;
       }
-      const wheelRot = -(frame.distanceMm * MM_TO_M) / 0.5;
+      const signedDistMm = signedDistancesMm[safeIdx] ?? frame.distanceMm;
+      const wheelRot = -(signedDistMm * MM_TO_M) / 0.52;
       for (const w of ctx.spinWheels) {
         w.rotation.z = wheelRot;
       }
 
+      if (ctx.reverseLightMat) {
+        ctx.reverseLightMat.emissiveIntensity = frame.reverse ? 2.2 : 0;
+        ctx.reverseLightMat.color.set(frame.reverse ? '#ffffff' : '#64748b');
+      }
+
       if (specs.vehicleType === 'tractor-trailer' && frame.trailerPoly) {
+        const kxMm = frame.kingpin.x;
+        const kyMm = frame.kingpin.y;
+        const kElevM = getTerrainElevationMm(kxMm, kyMm, terrainSlope) * MM_TO_M;
+        const trTilt = getTerrainPitchRollRad(kxMm, kyMm, frame.trailerAngle, terrainSlope);
+
         ctx.trailerGroup.visible = true;
-        ctx.trailerGroup.position.set(frame.kingpin.x * MM_TO_M, 0, frame.kingpin.y * MM_TO_M);
-        ctx.trailerGroup.rotation.y = -frame.trailerAngle;
+        ctx.trailerGroup.rotation.order = 'YZX';
+        ctx.trailerGroup.position.set(kxMm * MM_TO_M, kElevM, kyMm * MM_TO_M);
+        ctx.trailerGroup.rotation.set(trTilt.rollRad, -frame.trailerAngle, trTilt.pitchRad);
       } else {
         ctx.trailerGroup.visible = false;
       }
@@ -1223,7 +1285,17 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
     }
 
     ctx.requestRender();
-  }, [simulation, currentFrameIndex, specs.vehicleType]);
+  }, [simulation, currentFrameIndex, specs.vehicleType, signedDistancesMm, terrainSlope]);
+
+  // Sync 3D backdrop & fog cleanly with CAD Dark/Light theme
+  useEffect(() => {
+    const ctx = sceneCtxRef.current;
+    if (!ctx) return;
+    const bgHex = theme === 'dark' ? '#16171c' : '#dce8f5';
+    ctx.scene.background = new THREE.Color(bgHex);
+    ctx.scene.fog = new THREE.Fog(bgHex, 75, 240);
+    ctx.requestRender();
+  }, [theme]);
 
   useImperativeHandle(ref, () => ({
     exportPng: () => {
@@ -1242,40 +1314,123 @@ export const Kiseki3DView: React.FC<Kiseki3DViewProps> = ({
   }));
 
   const presets: Array<{ id: CameraPreset3D; label: string; icon: React.ReactNode }> = [
-    { id: 'orbit', label: '自由視点 / Tự do', icon: <Compass className="w-3.5 h-3.5" /> },
-    { id: 'top', label: '俯瞰 / Toàn cảnh', icon: <Eye className="w-3.5 h-3.5" /> },
-    { id: 'chase', label: '追従 / Bám đuôi', icon: <Video className="w-3.5 h-3.5" /> },
-    { id: 'driver', label: '運転席 / Tài xế', icon: <Navigation className="w-3.5 h-3.5" /> },
+    { id: 'orbit', label: isJa ? '自由視点' : 'Tự do', icon: <Compass className="w-3.5 h-3.5" /> },
+    { id: 'top', label: isJa ? '俯瞰' : 'Toàn cảnh', icon: <Eye className="w-3.5 h-3.5" /> },
+    { id: 'chase', label: isJa ? '追従' : 'Bám đuôi', icon: <Video className="w-3.5 h-3.5" /> },
+    { id: 'driver', label: isJa ? '運転席' : 'Tài xế', icon: <Navigation className="w-3.5 h-3.5" /> },
   ];
 
   return (
-    <div data-testid="kiseki-3d-view" className="relative flex-1 h-full overflow-hidden bg-sky-100">
-      <div ref={mountRef} className="w-full h-full" />
+    <div
+      data-testid="kiseki-3d-view"
+      className="relative flex-1 h-full overflow-hidden bg-[#dce8f5] dark:bg-[#16171c]"
+    >
+      <div
+        ref={mountRef}
+        className={`w-full h-full ${navMode === 'pan' ? 'cursor-grab active:cursor-grabbing' : 'cursor-move'}`}
+      />
 
       {contextLost && (
-        <div className="absolute inset-0 flex items-center justify-center bg-slate-100 text-slate-800 text-xs font-medium">
-          WebGL 3D context bị tạm dừng. Đang khôi phục...
+        <div className="absolute inset-0 flex items-center justify-center bg-[#F4F5F7] dark:bg-[#18181B] text-zinc-800 dark:text-zinc-200 text-xs font-medium">
+          {isJa ? 'WebGL 3Dコンテキストを復元中...' : 'WebGL 3D context bị tạm dừng. Đang khôi phục...'}
         </div>
       )}
 
-      {/* Top-Left 3D Camera Preset Strip (Solid surface, no backdrop-filter over WebGL) */}
-      <div className="absolute top-3 left-3 flex flex-wrap items-center gap-1 bg-white/95 border border-slate-200 rounded-md p-1 shadow-xs z-10">
+      {/* Top-Left 3D Camera Preset + Orbit/Pan/Zoom Toolbar (Solid surface, no backdrop-filter over WebGL) */}
+      <div className="absolute top-3 left-3 max-w-[calc(100%-24px)] flex flex-wrap items-center gap-0.5 bg-[#F4F5F7]/95 dark:bg-[#18181B]/95 border border-[#E4E4E7] dark:border-[#27272A] rounded-lg p-1 shadow-md z-10">
         {presets.map((p) => (
           <button
             key={p.id}
             type="button"
             onClick={() => onChangeCameraPreset(p.id)}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+            className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
               cameraPreset === p.id
-                ? 'bg-sky-600 text-white'
-                : 'text-slate-700 hover:bg-slate-100'
+                ? 'bg-[#2563EB] text-white'
+                : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-zinc-800'
             }`}
           >
             {p.icon}
             <span>{p.label}</span>
           </button>
         ))}
+
+        <div className="w-px h-4 bg-[#E4E4E7] dark:bg-[#27272A] mx-0.5" aria-hidden="true" />
+
+        <button
+          type="button"
+          onClick={() => setNavMode('orbit')}
+          title={isJa ? '左ドラッグで3D回転' : 'Kéo chuột trái để xoay 3D'}
+          className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+            navMode === 'orbit'
+              ? 'bg-white dark:bg-[#27272A] text-zinc-900 dark:text-zinc-100 shadow-2xs'
+              : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800'
+          }`}
+        >
+          <Rotate3d className="w-3.5 h-3.5" aria-hidden="true" />
+          <span>{isJa ? '回転' : 'Xoay'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setNavMode('pan')}
+          title={isJa ? '左ドラッグで視点移動' : 'Kéo chuột trái để dịch chuyển 3D'}
+          className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+            navMode === 'pan'
+              ? 'bg-white dark:bg-[#27272A] text-zinc-900 dark:text-zinc-100 shadow-2xs'
+              : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800'
+          }`}
+        >
+          <Hand className="w-3.5 h-3.5" aria-hidden="true" />
+          <span>{isJa ? '移動' : 'Kéo'}</span>
+        </button>
+
+        <div className="w-px h-4 bg-[#E4E4E7] dark:bg-[#27272A] mx-0.5" aria-hidden="true" />
+
+        <button
+          type="button"
+          aria-label={isJa ? '3D拡大' : 'Phóng to 3D'}
+          onClick={() => zoomCameraBy(0.8)}
+          className="p-1 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 rounded-md cursor-pointer"
+        >
+          <ZoomIn className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          aria-label={isJa ? '3D縮小' : 'Thu nhỏ 3D'}
+          onClick={() => zoomCameraBy(1.25)}
+          className="p-1 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 rounded-md cursor-pointer"
+        >
+          <ZoomOut className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          aria-label={isJa ? '3D全体表示' : 'Vừa khung hình 3D'}
+          onClick={fitCameraToScene}
+          className="p-1 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 rounded-md cursor-pointer"
+        >
+          <Maximize2 className="w-3.5 h-3.5" />
+        </button>
       </div>
+
+      {/* Active Engineering Telemetry Tag (Slope / Crane / BESS) */}
+      {(terrainSlope.enabled || cargo.enabled || craneLift.workMode) && (
+        <div className="absolute bottom-3 right-3 flex flex-col items-end gap-1 z-10 pointer-events-none">
+          {terrainSlope.enabled && (
+            <div className="px-2 py-0.5 rounded bg-[#F4F5F7]/95 dark:bg-[#18181B]/95 border border-[#E4E4E7] dark:border-[#27272A] text-[10px] font-mono text-zinc-700 dark:text-zinc-200 shadow-sm tabular-nums">
+              {isJa ? '勾配' : 'Dốc'} {terrainSlope.gradePercent >= 0 ? '+' : ''}
+              {terrainSlope.gradePercent.toFixed(1)}%
+              {terrainSlope.crossSlopePercent !== 0
+                ? ` / ${isJa ? '横断' : 'Ngang'} ${terrainSlope.crossSlopePercent.toFixed(1)}%`
+                : ''}
+            </div>
+          )}
+          {cargo.enabled && (
+            <div className="px-2 py-0.5 rounded bg-[#F4F5F7]/95 dark:bg-[#18181B]/95 border border-[#E4E4E7] dark:border-[#27272A] text-[10px] font-mono text-zinc-700 dark:text-zinc-200 shadow-sm tabular-nums">
+              {cargo.name} • {cargo.weightTon.toFixed(1)}t
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };
